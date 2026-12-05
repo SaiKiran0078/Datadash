@@ -15,7 +15,7 @@ A browser-based analytics workspace to **profile, prepare, explore, visualize, a
 
 [Features](#features) · [Workflow](#workflow) · [Quick start](#quick-start) · [Architecture](#architecture) · [Documentation](#documentation)
 
-**Demo:** No public demo is currently published. Run DataDash locally with Docker Compose.
+**Live Demo:** https://datadash-portfolio-web.onrender.com
 
 </div>
 
