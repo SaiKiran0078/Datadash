@@ -1,6 +1,6 @@
 # DataDash API Reference
 
-Base URL: `http://localhost:8001/api` (or `http://localhost:8081/api` via Docker). Interactive docs: `/api/docs`.
+Base URL for local backend development: `http://localhost:8000/api`. With Docker Compose, use `http://localhost:<DATADASH_PORT>/api` (default `http://localhost:8081/api`; use the port configured in `.env`). Interactive docs: `/api/docs`.
 Protected endpoints need `Authorization: Bearer <token>`.
 Errors look like `{ "detail": "message" }` (validation errors list the failing fields).
 
@@ -18,11 +18,11 @@ Errors: `422` invalid email / password < 8 chars · `409` email taken (register)
 ### POST /datasets  (multipart/form-data)
 | Field | Notes |
 |---|---|
-| `file` | `.csv`, `.tsv`, `.xlsx` · ≤ 10 MB · ≤ 200,000 rows · ≤ 200 columns |
+| `file` | `.csv`, `.tsv`, `.xlsx` · ≤ 25 MB by default (configurable) · ≤ 200,000 rows · ≤ 200 columns |
 | `name` | optional display name |
 
 ```bash
-curl -H "Authorization: Bearer $TOKEN" -F "file=@sample_data/sales.csv" localhost:8001/api/datasets
+curl -H "Authorization: Bearer $TOKEN" -F "file=@sample_data/sales.csv" localhost:8000/api/datasets
 ```
 → `201`
 ```json
@@ -158,8 +158,9 @@ The upload experience invokes this endpoint after a successful upload. The pipel
 - `POST /api/dashboards/{dashboard_id}/query` accepts `{ "filters": [...] }` and returns all saved widgets rendered against temporary cross-filters. This does not persist the filter state; use the dashboard update route to save it.
 - `GET /api/datasets/{dataset_id}/values?column={column}&limit=100` returns owner-scoped distinct values (datetime columns are grouped by month for drill-down).
 - `POST /api/datasets/{dataset_id}/combine` creates a new derived dataset using `{ "mode":"append", "other_dataset_id": 2 }` or `{ "mode":"join", "other_dataset_id": 2, "left_key":"id", "right_key":"id", "join_type":"left" }`. Append requires matching column names. Join supports left, inner, right and outer. Source datasets are not modified.
-- `GET /api/dashboards/{dashboard_id}/export/powerbi-project` returns a self-contained PBIP project ZIP with an embedded CSV snapshot, report definition and semantic model.
-- `GET /api/dashboards/{dashboard_id}/export/tableau` returns a `.twbx` packaged workbook.
+- `GET /api/dashboards/{dashboard_id}/export/powerbi-project` returns a self-contained PBIP/PBIR project scaffold with an embedded CSV snapshot, report definition and semantic model. Native Power BI Desktop refresh/render validation is required before production use.
+- `GET /api/dashboards/{dashboard_id}/export/powerbi` returns a simpler Power BI starter ZIP (CSV, M, DAX and visual metadata), not a native PBIP project.
+- `GET /api/dashboards/{dashboard_id}/export/tableau` returns a `.twbx` workbook scaffold with packaged CSV and chart-ready extracts; validate worksheets in Tableau before publication.
 - `GET /api/dashboards/{dashboard_id}/export/powerpoint` returns an editable `.pptx` executive deck.
 
 
@@ -173,3 +174,7 @@ The upload experience invokes this endpoint after a successful upload. The pipel
 - `POST /api/datasets/workbook/sheets` accepts multipart `file` (`.xlsx`) and returns the workbook's worksheet names. It does not create a dataset.
 - `POST /api/datasets/workbook/import` accepts multipart `file` and `sheet_names` (a JSON array of exact worksheet names). Each selected worksheet is ingested independently and saved as its own dataset. The import is all-or-nothing: if any selected sheet fails validation or storage/DB commit, no datasets from that request are retained.
 - Worksheet selection is owner-authenticated, enforces upload/row/column/dataset quotas, and rejects unknown or duplicate sheet names. Existing `POST /api/datasets` remains backward-compatible and imports the first worksheet when no sheet is specified.
+
+## `POST /api/datasets/{id}/ask`
+
+Body: `{"question":"Which region has the highest total revenue?"}`. Requires authentication and dataset ownership. Returns calculation-backed evidence, status, answer, calculation, method, sample size, interpretation, limitations, visuals, and recommendation. Supported calculation types and limits are documented in [QA_ENGINE.md](QA_ENGINE.md).

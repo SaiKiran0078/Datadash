@@ -2,6 +2,7 @@ import copy
 import io
 import json
 import re
+import threading
 from datetime import UTC
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
@@ -25,10 +26,12 @@ from app.engine.loader import workbook_sheet_names
 from app.engine.outliers import find_outliers
 from app.engine.pipeline import ingest
 from app.engine.profile import profile_frame
+from app.engine.question_analysis import analyze_business_questions, dedupe_questions
 from app.engine.query import build_chart, table_page
-from app.engine.recommend import recommend_charts
+from app.engine.recommend import ADDITIVE_NAMES, AVERAGE_NAMES, HEADLINE_NAMES, recommend_charts
 from app.engine.serialize import to_jsonable
 from app.schemas import (
+    AskRequest,
     AutoBuildRequest,
     ChartRequest,
     CleanRequest,
@@ -40,11 +43,78 @@ from app.services.dataset_store import DatasetStore
 
 router = APIRouter(prefix="/datasets", tags=["datasets"])
 
+
+def _fit_name(base: str, suffix: str, limit: int) -> str:
+    """``base + suffix`` that never exceeds the database column length (the suffix is always kept)."""
+    room = max(limit - len(suffix), 1)
+    base = base if len(base) <= room else base[: max(room - 1, 1)].rstrip() + "\u2026"
+    return f"{base}{suffix}"[:limit]
+
 # Bounded process-local cache for read-only analysis results.
 # Committed cleaning operations create a new stored_name, invalidating old entries.
 _ANALYSIS_CACHE: dict[tuple, dict] = {}
 _ANALYSIS_CACHE_LIMIT = 8
+_ANALYSIS_CACHE_LOCK = threading.Lock()
+MAX_DASHBOARD_WIDGETS = 20   # same ceiling as WidgetIn / DashboardIn, so an auto-built dashboard can always be re-saved   # request handlers run in a thread pool
 
+
+
+def _structural_missing_context(frame, mask, column, schema):
+    """Spot a value in another field that every missing row shares and that is rare elsewhere.
+
+    Example: every blank TotalCharges belongs to a customer with tenure = 0 (not yet billed). That points to a
+    structural reason for the gap, so a statistical fill (median) would be the wrong default.
+    """
+    missing_n = int(mask.sum())
+    if missing_n < 2 or missing_n >= len(frame):
+        return None
+    present = ~mask
+    best = None
+    for col in schema:
+        name = col["name"]
+        if name == column or col.get("kind") in {"id", "text"}:
+            continue
+        missing_values = frame.loc[mask, name]
+        if missing_values.isna().any():
+            continue
+        unique = missing_values.unique()
+        if len(unique) != 1:
+            continue
+        value = unique[0]
+        share_present = float((frame.loc[present, name] == value).mean()) if present.any() else 0.0
+        if share_present <= 0.05 and (best is None or share_present < best[0]):
+            best = (share_present, name, value)
+    if not best:
+        return None
+    share_present, name, value = best
+    shown = str(int(value)) if isinstance(value, float) and float(value).is_integer() else str(value)
+    return {"column": name, "value": shown, "records": missing_n, "share_of_recorded_pct": round(100 * share_present, 1),
+            "text": f"All {missing_n:,} rows with a missing {column} have {name} = {shown}, which holds for only {100 * share_present:.1f}% of rows with a recorded {column}."}
+
+
+def _pick_pivot_segments(segment_analysis, limit: int = 3):
+    """Choose the pivot summaries that actually differentiate groups, one per dimension, headline measures first."""
+    scored = []
+    for seg in segment_analysis or []:
+        groups = [g for g in seg.get("groups") or [] if g.get("mean") is not None and g.get("count", 0) >= 5]
+        if len(groups) < 2:
+            continue
+        means = [float(g["mean"]) for g in groups]
+        typical = sum(abs(m) for m in means) / len(means) or 1.0
+        spread = (max(means) - min(means)) / typical
+        measure = seg.get("measure", "")
+        tier = 3 if AVERAGE_NAMES.search(measure) else 0 if HEADLINE_NAMES.search(measure) else 1 if ADDITIVE_NAMES.search(measure) else 2
+        scored.append((tier, -spread, seg))
+    scored.sort(key=lambda item: (item[0], item[1]))
+    chosen, seen_dimensions = [], set()
+    for _, _, seg in scored:
+        if seg.get("category") in seen_dimensions:
+            continue
+        chosen.append(seg)
+        seen_dimensions.add(seg.get("category"))
+        if len(chosen) >= limit:
+            break
+    return chosen
 
 def summary(ds: Dataset) -> dict:
     return {
@@ -81,7 +151,7 @@ def upload(
     stored = store.save(result.frame)
     ds = Dataset(
         owner_id=user.id,
-        name=(name or filename.rsplit(".", 1)[0] or "Dataset").strip()[:150],
+        name=((name or "").strip() or filename.rsplit(".", 1)[0].strip() or "Dataset")[:150],
         original_filename=filename,
         stored_name=stored,
         n_rows=len(result.frame),
@@ -236,6 +306,21 @@ def chart(
     return build_chart(frame, schema, body.spec.clean(), [f.model_dump() for f in body.filters])
 
 
+@router.post("/{dataset_id}/ask")
+def ask(
+    dataset_id: int,
+    body: AskRequest,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+    store: DatasetStore = Depends(get_store),
+):
+    """Answer one question from direct calculation on the stored dataset (see docs/QA_ENGINE.md)."""
+    ds = owned_dataset(db, user, dataset_id)
+    frame = store.load(ds)
+    answer = analyze_business_questions(frame, [body.question.strip()], "", [])[0]
+    return to_jsonable({"dataset_id": ds.id, **answer})
+
+
 @router.post("/{dataset_id}/rows")
 def rows(
     dataset_id: int,
@@ -343,7 +428,7 @@ def combine_datasets(
     typed, schema = analyze_frame(result)
     profile = profile_frame(typed, schema)
     stored = store.save(typed)
-    derived = Dataset(owner_id=user.id, name=f"{source.name} + {other.name}", original_filename=f"{label}: {source.original_filename} + {other.original_filename}", stored_name=stored, n_rows=len(typed), n_cols=typed.shape[1], schema_json=schema, profile_json=profile, notes_json=[f"Derived using {label} from datasets {source.id} and {other.id}.", "Source datasets were not modified."])
+    derived = Dataset(owner_id=user.id, name=_fit_name(f"{source.name} + {other.name}", "", 150), original_filename=_fit_name(f"{label}: {source.original_filename} + {other.original_filename}", "", 255), stored_name=stored, n_rows=len(typed), n_cols=typed.shape[1], schema_json=schema, profile_json=profile, notes_json=[f"Derived using {label} from datasets {source.id} and {other.id}.", "Source datasets were not modified."])
     try:
         db.add(derived); db.commit(); db.refresh(derived)
     except Exception:
@@ -376,7 +461,8 @@ def analyst_analysis(
 
     ds = owned_dataset(db, user, dataset_id)
     cache_key = (ds.id, ds.name, ds.stored_name, repr((ds.profile_json or {}).get("ingestion_diagnostics", [])))
-    cached = _ANALYSIS_CACHE.get(cache_key)
+    with _ANALYSIS_CACHE_LOCK:
+        cached = _ANALYSIS_CACHE.get(cache_key)
     if cached is not None:
         return copy.deepcopy(cached)
     frame = store.load(ds)
@@ -390,6 +476,33 @@ def analyst_analysis(
     category_cols = [c["name"] for c in schema if c.get("kind") in {"categorical", "boolean", "text"}
                      and not _identifier_column(c["name"]) and 2 <= frame[c["name"]].nunique(dropna=True) <= 30]
     analysis_numeric_cols = [c for c in numeric_cols if not _identifier_column(c) and frame[c].nunique(dropna=True) > 2]
+
+    # Financial datasets need business-outcome measures before schema-order
+    # fields such as quantity, unit price or unit cost. Keep the remaining
+    # measures available for supporting analysis, but never let them displace
+    # revenue/profit in the headline trend and segment series.
+    from app.engine.insights import calculate_financial_metrics
+    financial_profile = calculate_financial_metrics(frame)
+    if financial_profile:
+        financial_order = [
+            financial_profile.get("revenue_column"),
+            financial_profile.get("profit_column"),
+            financial_profile.get("cost_column"),
+            financial_profile.get("quantity_column"),
+            financial_profile.get("unit_cost_column"),
+        ]
+        preferred = [name for name in financial_order if name in analysis_numeric_cols]
+        analysis_numeric_cols = list(dict.fromkeys(preferred + analysis_numeric_cols))
+    else:
+        # Insurance-style datasets have premium/claim monetary outcomes but
+        # are not profit-and-loss datasets. Put those business outcomes ahead
+        # of demographics such as Age or average coverage for the default trend.
+        insurance_priority = [
+            name for token in ("premium", "claim")
+            for name in analysis_numeric_cols if token in name.lower()
+        ]
+        if insurance_priority:
+            analysis_numeric_cols = list(dict.fromkeys(insurance_priority + analysis_numeric_cols))
 
     numeric_summary = []
     for name in numeric_cols[:20]:
@@ -442,24 +555,41 @@ def analyst_analysis(
     segment_dimension_cols = list(dict.fromkeys(category_cols + binary_numeric_cols))
     # Segment comparisons report both total and average to avoid volume bias.
     segment_analysis = []
-    for category in segment_dimension_cols[:8]:
+    for category in segment_dimension_cols[:12]:
         top_groups = frame[category].astype("string").fillna("(Missing)").value_counts().head(8).index.tolist()
         subset = frame[frame[category].astype("string").fillna("(Missing)").isin(top_groups)]
-        for measure in analysis_numeric_cols[:3]:
+        for measure in analysis_numeric_cols[:6]:
             grouped = subset.assign(_segment=subset[category].astype("string").fillna("(Missing)")).groupby("_segment", dropna=False)[measure].agg(["count", "sum", "mean"]).reset_index()
             segment_analysis.append({"category": category, "measure": measure, "groups": [{"value": str(r["_segment"]), "count": int(r["count"]), "sum": float(r["sum"]) if pd.notna(r["sum"]) else 0.0, "mean": float(r["mean"]) if pd.notna(r["mean"]) else None} for _, r in grouped.iterrows()]})
 
     time_series = []
     if date_cols and analysis_numeric_cols:
         date_name = date_cols[0]
-        dated = frame[[date_name] + analysis_numeric_cols[:3]].copy()
+        dated = frame[[date_name] + analysis_numeric_cols[:6]].copy()
         dated[date_name] = pd.to_datetime(dated[date_name], errors="coerce")
         dated = dated.dropna(subset=[date_name])
         if not dated.empty:
             dated["_period"] = dated[date_name].dt.to_period("M").astype(str)
-            for measure in analysis_numeric_cols[:3]:
-                grouped = dated.groupby("_period")[measure].agg(["count", "sum", "mean"]).tail(36).reset_index()
-                time_series.append({"date_column": date_name, "measure": measure, "periods": [{"period": str(r["_period"]), "count": int(r["count"]), "sum": float(r["sum"]) if pd.notna(r["sum"]) else 0.0, "mean": float(r["mean"]) if pd.notna(r["mean"]) else None} for _, r in grouped.iterrows()]})
+            for measure in analysis_numeric_cols[:6]:
+                grouped = dated.groupby("_period").agg(
+                    count=(measure, "count"),
+                    sum=(measure, "sum"),
+                    mean=(measure, "mean"),
+                    start_date=(date_name, "min"),
+                    end_date=(date_name, "max"),
+                ).tail(36).reset_index()
+                time_series.append({
+                    "date_column": date_name,
+                    "measure": measure,
+                    "periods": [{
+                        "period": str(r["_period"]),
+                        "count": int(r["count"]),
+                        "sum": float(r["sum"]) if pd.notna(r["sum"]) else 0.0,
+                        "mean": float(r["mean"]) if pd.notna(r["mean"]) else None,
+                        "start_date": r["start_date"].date().isoformat() if pd.notna(r["start_date"]) else None,
+                        "end_date": r["end_date"].date().isoformat() if pd.notna(r["end_date"]) else None,
+                    } for _, r in grouped.iterrows()]
+                })
 
     rows = len(frame)
     cells = rows * len(schema)
@@ -507,7 +637,29 @@ def analyst_analysis(
     quality_issues = []
     for item in missing_by_column:
         severity = "high" if item["pct"] >= 20 else "medium" if item["pct"] >= 5 else "low"
-        quality_issues.append({"id": f"missing-{item['column']}", "type": "missing", "severity": severity, "title": f"{item['missing']:,} missing values in {item['column']}", "column": item["column"], "count": item["missing"], "pct": item["pct"], "sample_rows": item["sample_rows"], "suggestion": item["suggestion"], "recommended_operation": item["recommended_operation"]})
+        missing_context = []
+        for context_column in schema:
+            context_name = context_column["name"]
+            if context_name == item["column"] or context_column.get("kind") not in {"categorical", "boolean", "text"}:
+                continue
+            if frame[context_name].nunique(dropna=True) > 12 or frame[context_name].nunique(dropna=True) < 2:
+                continue
+            grouped_missing = frame.assign(_missing=missing_masks[item["column"]]).groupby(context_name, dropna=False)["_missing"].agg(["sum", "count"]).reset_index()
+            for _, group in grouped_missing.iterrows():
+                count_missing = int(group["sum"])
+                if count_missing:
+                    category_value = "(Not recorded)" if pd.isna(group[context_name]) else str(group[context_name])
+                    missing_context.append({"dimension": context_name, "value": category_value, "missing": count_missing, "records": int(group["count"]), "pct": round(100 * count_missing / int(group["count"]), 1) if int(group["count"]) else 0})
+            if missing_context:
+                break
+        structural = _structural_missing_context(frame, missing_masks[item["column"]], item["column"], schema)
+        suggestion, recommended_operation = item["suggestion"], item["recommended_operation"]
+        if structural and item["suggested_strategy"] in {"median", "mode"}:
+            suggestion = (structural["text"] + " That points to a structural reason rather than random loss, so confirm the business meaning with the data owner "
+                          "before imputing; a median or mode fill could misstate these records. Leave them blank or use a documented value instead.")
+            recommended_operation = None
+            missing_context = []   # the structural link explains the gap better than an unrelated category split
+        quality_issues.append({"id": f"missing-{item['column']}", "type": "missing", "severity": severity, "title": f"{item['missing']:,} missing values in {item['column']}", "column": item["column"], "count": item["missing"], "pct": item["pct"], "sample_rows": item["sample_rows"], "suggestion": suggestion, "missingness_context": missing_context, "structural_context": structural, "recommended_operation": recommended_operation})
     if duplicates:
         quality_issues.append({"id": "duplicate-rows", "type": "duplicates", "severity": "medium", "title": f"{duplicates:,} exact duplicate rows", "count": duplicates, "pct": duplicate_pct, "suggestion": "Inspect duplicate records and confirm the true business key before removing them. Exact duplicates are not always invalid repeated events.", "recommended_operation": {"type": "drop_duplicates"}})
     # Upload-time parse failures are retained in the profile because coercion to a typed
@@ -518,7 +670,7 @@ def analyst_analysis(
             "id": f"parse-{item['column']}", "type": "parse_errors", "severity": "high",
             "title": f"{item['count']:,} values could not be parsed in {item['column']}",
             "column": item["column"], "count": item["count"],
-            "sample_rows": [sample["row"] for sample in item.get("sample_values", [])],
+            "sample_rows": [sample["row"] for sample in item.get("sample_values", []) if "row" in sample],
             "sample_values": item.get("sample_values", []),
             "suggestion": item.get("recommendation", "Review source values before changing them."),
         })
@@ -531,6 +683,11 @@ def analyst_analysis(
     for stat in numeric_summary:
         if stat["count"] >= 4:
             values = pd.to_numeric(frame[stat["column"]], errors="coerce").dropna()
+            # Binary 0/1 flags are categorical dimensions, not continuous
+            # distributions. IQR fences on an imbalanced flag create false
+            # positive outlier counts (for example SeniorCitizen).
+            if values.nunique(dropna=True) <= 2:
+                continue
             q1, q3 = values.quantile(.25), values.quantile(.75)
             flagged = int(((values < q1 - 1.5 * (q3-q1)) | (values > q3 + 1.5 * (q3-q1))).sum())
             if flagged:
@@ -539,7 +696,7 @@ def analyst_analysis(
     findings = []
     recommendations = []
     for item in parse_diagnostics:
-        samples = ", ".join(f"row {sample['row']}: {sample['value']}" for sample in item.get("sample_values", [])[:4])
+        samples = ", ".join(f"row {sample['row']}: {sample['value']}" if "row" in sample else str(sample.get("value", "")) for sample in item.get("sample_values", [])[:4])
         findings.append({
             "id": f"parse-{item['column']}",
             "title": f"Type conversion needs review in {item['column']}",
@@ -554,11 +711,10 @@ def analyst_analysis(
             "priority": "high",
         })
     if missing:
-        worst = sorted(
-            [{"column": c["name"], "missing": int(frame[c["name"]].isna().sum()), "pct": round(100 * float(frame[c["name"]].isna().mean()), 1)} for c in schema],
-            key=lambda x: x["missing"], reverse=True,
-        )[:3]
-        findings.append({"id": "missing", "title": "Missing data needs review", "evidence": f"{missing:,} of {cells:,} cells are empty ({missing_pct}%). Most affected: " + ", ".join(f"{x['column']} ({x['pct']}%)" for x in worst if x["missing"]), "interpretation": "Missingness can change averages, totals and group comparisons. The pattern matters as much as the overall percentage.", "severity": "high" if missing_pct >= 10 else "medium"})
+        # Same definition of "missing" as the table above (nulls plus blank/whitespace-only text).
+        worst = sorted(missing_by_column, key=lambda x: x["missing"], reverse=True)[:3]
+        missing_pct_text = f"{missing_pct:.1f}%" if missing_pct >= 0.1 else "<0.1%"
+        findings.append({"id": "missing", "title": "Missing data needs review", "evidence": f"{missing:,} of {cells:,} cells are empty ({missing_pct_text}). Most affected: " + ", ".join(f"{x['column']} ({x['pct']}%)" for x in worst), "interpretation": "Missingness can change averages, totals and group comparisons. The pattern matters as much as the overall percentage.", "severity": "high" if missing_pct >= 10 else "medium"})
         recommendations.append({"id": "missing-review", "title": "Investigate missingness by field", "action": "Check whether blanks mean not recorded, not applicable or zero. Fill only when a defensible rule exists; otherwise preserve an explicit Unknown category or exclude with a documented reason.", "priority": "high"})
     else:
         findings.append({"id": "complete", "title": "No empty cells detected", "evidence": "The current dataset has no null or empty cells in the inferred dataframe.", "interpretation": "Completeness is strong for this snapshot, but it does not guarantee accuracy or consistency.", "severity": "positive"})
@@ -657,15 +813,26 @@ def analyst_analysis(
         "analyst_questions": questions,
         "method_notes": ["Findings are descriptive and calculated from the current dataset snapshot.", "Pearson correlation measures linear association; it does not establish causation.", "Potential duplicates are exact full-row duplicates. Validate business keys before removal.", "Outlier and missing-value treatment should be justified and documented before publication."],
     }
-    if len(_ANALYSIS_CACHE) >= _ANALYSIS_CACHE_LIMIT:
-        _ANALYSIS_CACHE.pop(next(iter(_ANALYSIS_CACHE)))
-    _ANALYSIS_CACHE[cache_key] = copy.deepcopy(result)
+    with _ANALYSIS_CACHE_LOCK:
+        while len(_ANALYSIS_CACHE) >= _ANALYSIS_CACHE_LIMIT:
+            _ANALYSIS_CACHE.pop(next(iter(_ANALYSIS_CACHE)), None)
+        _ANALYSIS_CACHE[cache_key] = copy.deepcopy(result)
     return result
 
 _CLEAN_OPS = {"trim_text", "fill_missing", "drop_missing_rows", "drop_duplicates", "drop_column", "rename_column", "convert_type", "remove_outliers", "replace_value", "calculated_column"}
 
 
 def _clean_frame(frame, operations):
+    """Apply operations; unexpected pandas errors become clear 4xx DataErrors instead of server errors."""
+    try:
+        return _clean_frame_unchecked(frame, operations)
+    except DataError:
+        raise
+    except (TypeError, ValueError, KeyError, AttributeError, ArithmeticError) as exc:
+        raise DataError(f"The cleaning operation could not be applied: {exc}") from exc
+
+
+def _clean_frame_unchecked(frame, operations):
     """Apply validated, explicit operations to a copy; never mutate the stored frame in preview mode."""
     import pandas as pd
     from pandas.api.types import is_numeric_dtype
@@ -714,7 +881,7 @@ def _clean_frame(frame, operations):
                     df[col] = s.fillna(parsed)
                 else:
                     raise DataError(f"{col} is a date field. Use Forward fill, Backward fill, or a valid custom date. Do not use a numeric or category fill method.")
-            elif is_number:
+            elif is_number and not is_boolean:
                 if strategy == "mean": value = s.mean()
                 elif strategy == "median": value = s.median()
                 elif strategy == "mode":
@@ -787,7 +954,10 @@ def _clean_frame(frame, operations):
             s = df[col].dropna()
             if len(s) < 4: raise DataError("At least four numeric values are needed")
             q1, q3 = s.quantile(.25), s.quantile(.75); spread = q3-q1
-            factor = float(op.get("factor", 1.5))
+            try:
+                factor = float(op.get("factor", 1.5))
+            except (TypeError, ValueError):
+                raise DataError("Outlier factor must be 1.5 or 3") from None
             if factor not in (1.5, 3.0): raise DataError("Outlier factor must be 1.5 or 3")
             df = df[df[col].isna() | df[col].between(q1-factor*spread, q3+factor*spread)]
         elif kind == "calculated_column":
@@ -802,6 +972,10 @@ def _clean_frame(frame, operations):
         elif kind == "replace_value":
             if not col: raise DataError("Choose a column to update")
             old, new = op.get("find"), op.get("replace", "")
+            if old is None or (isinstance(old, str) and not old.strip() and not is_numeric_dtype(df[col])):
+                raise DataError("Enter the value to find.")
+            if new is None:
+                new = ""
             series = df[col]
             if is_numeric_dtype(series):
                 old_value = pd.to_numeric(old, errors="coerce")
@@ -874,11 +1048,14 @@ def apply_clean(dataset_id: int, body: CleanRequest, user: User = Depends(curren
                     continue
                 candidate = dict(widget)
                 raw_spec = candidate.get("spec")
-                spec = dict(raw_spec) if isinstance(raw_spec, dict) else {}
-                for key in ("x", "y", "color_by"):
-                    if spec.get(key) in column_map:
-                        spec[key] = column_map[spec[key]]
-                candidate["spec"] = spec
+                if isinstance(raw_spec, dict):          # saved tables legitimately have no chart spec; keep them as-is
+                    spec = dict(raw_spec)
+                    for key in ("x", "y", "color_by"):
+                        if spec.get(key) in column_map:
+                            spec[key] = column_map[spec[key]]
+                    candidate["spec"] = spec
+                elif candidate.get("display_type", "chart") != "table":
+                    candidate["spec"] = {}
                 raw_filters = candidate.get("filters") or []
                 candidate["filters"] = [
                     mapped for item in raw_filters
@@ -897,11 +1074,9 @@ def apply_clean(dataset_id: int, body: CleanRequest, user: User = Depends(curren
             profile_json=ds.profile_json, notes_json=ds.notes_json or [],
             label=" + ".join(op.get("type", "Transform").replace("_", " ").title() for op in body.operations[:3])))
         old_undo = db.scalars(select(DatasetHistory).where(DatasetHistory.dataset_id == ds.id, DatasetHistory.stack == "undo").order_by(DatasetHistory.id.desc()).offset(30)).all()
-        for entry in old_undo:
-            store.delete_file(entry.stored_name)
-            db.delete(entry)
-        for entry in redo_entries:
-            store.delete_file(entry.stored_name)
+        files_to_delete = []
+        for entry in [*old_undo, *redo_entries]:
+            files_to_delete.append(entry.stored_name)
             db.delete(entry)
         ds.stored_name = new_name
         ds.n_rows, ds.n_cols = len(typed), len(typed.columns)
@@ -922,6 +1097,12 @@ def apply_clean(dataset_id: int, body: CleanRequest, user: User = Depends(curren
         db.commit()
     except Exception:
         db.rollback(); store.delete_file(new_name); raise
+    # Only now - after the database commit - is it safe to drop the snapshots nothing points at any more.
+    for stored_name in files_to_delete:
+        try:
+            store.delete_file(stored_name)
+        except Exception:  # an orphaned snapshot is harmless; failing the request after a commit is not
+            pass
     return detail(ds)
 
 
@@ -1033,6 +1214,11 @@ def pivot_table(dataset_id: int, body: dict, user: User = Depends(current_user),
     columns = body.get("columns") or []
     measure = body.get("measure")
     agg = body.get("aggregation", "sum")
+    if (not isinstance(rows, list) or not isinstance(columns, list)
+            or any(not isinstance(c, str) for c in rows + columns)
+            or (measure is not None and not isinstance(measure, str))
+            or not isinstance(agg, str)):
+        raise HTTPException(422, "rows and columns must be lists of column names; measure and aggregation must be text")
     allowed = {"sum", "mean", "median", "count", "min", "max"}
     if agg not in allowed: raise HTTPException(422, "Unsupported aggregation")
     dimensions = rows + columns
@@ -1041,6 +1227,11 @@ def pivot_table(dataset_id: int, body: dict, user: User = Depends(current_user),
     if measure and measure not in frame.columns: raise HTTPException(422, "Choose a valid measure")
     if agg != "count" and (not measure or not pd.api.types.is_numeric_dtype(frame[measure])):
         raise HTTPException(422, "Choose a numeric measure for this aggregation")
+    combinations = 1
+    for c in dimensions:
+        combinations *= max(int(frame[c].nunique(dropna=False)), 1)
+    if combinations > 250_000:
+        raise HTTPException(422, f"These dimensions create about {combinations:,} combinations. Choose fewer or lower-cardinality fields.")
     try:
         if not measure:
             work = frame.copy()
@@ -1054,9 +1245,10 @@ def pivot_table(dataset_id: int, body: dict, user: User = Depends(current_user),
             pivot.columns = [" / ".join(str(v) for v in c if str(v) not in ("", "None")) if isinstance(c, tuple) else str(c) for c in pivot.columns]
         else:
             pivot = work.groupby(rows, dropna=False)[value_field].agg(function).reset_index(name=("count_records" if not measure else f"{agg}_{measure}"))
+        total_rows = len(pivot)
         pivot = pivot.head(500)
         records = pivot.astype(object).where(pd.notna(pivot), None).to_dict(orient="records")
-        return {"columns": list(pivot.columns), "rows": to_jsonable(records), "row_count": len(pivot), "truncated": len(pivot) >= 500,
+        return {"columns": list(pivot.columns), "rows": to_jsonable(records), "row_count": len(pivot), "total_rows": total_rows, "truncated": total_rows > 500,
                 "configuration": {"rows": rows, "columns": columns, "measure": measure, "aggregation": agg}}
     except Exception as exc:
         raise HTTPException(422, f"Could not build pivot: {exc}") from exc
@@ -1106,6 +1298,15 @@ def auto_build_analyst_workspace(
     analysis = analyst_analysis(dataset_id, user, db, store)
     frame = store.load(ds)
     suggestions_list = recommend_charts(frame, ds.schema_json, limit=12)
+    questions = dedupe_questions([q for q in (body.business_questions or ([body.business_question] if body.business_question else [])) if q and q.strip()])[:10]
+    # Prioritise charts whose field names/titles overlap the analyst's questions.
+    question_terms = {token for q in questions for token in re.findall(r"[a-z][a-z0-9_]{2,}", q.lower())}
+    if question_terms:
+        def question_relevance(item):
+            spec = item.get("spec", {})
+            hay = " ".join([str(item.get("title", "")), str(spec.get("x", "")), str(spec.get("y", "")), str(spec.get("color_by", ""))]).lower()
+            return sum(1 for token in question_terms if token in hay)
+        suggestions_list.sort(key=question_relevance, reverse=True)
 
     # Generate a varied dashboard, grouped into navigable analytical pages.
     widgets = []
@@ -1135,44 +1336,88 @@ def auto_build_analyst_workspace(
         page_counts[page] += 1
 
     # Add compact, decision-useful pivot summaries to the Segments page.
-    for pivot_index, segment in enumerate(analysis.get("segment_analysis", [])[:3], start=1):
+    for pivot_index, segment in enumerate(_pick_pivot_segments(analysis.get("segment_analysis", [])), start=1):
         groups = segment.get("groups") or []
-        if len(groups) < 2:
-            continue
         measure = segment.get("measure", "measure")
         category = segment.get("category", "segment")
+        # Durations and rates (tenure, price...) are averaged, never summed.
+        additive = not AVERAGE_NAMES.search(measure)
+        columns = ["Segment", "Records"] + ([f"Total {measure}"] if additive else []) + [f"Average {measure}"]
         table_rows = [{
             "Segment": group.get("value"),
             "Records": group.get("count"),
-            f"Total {measure}": group.get("sum"),
+            **({f"Total {measure}": group.get("sum")} if additive else {}),
             f"Average {measure}": group.get("mean"),
         } for group in groups[:20]]
         widgets.append({
             "id": f"auto-pivot-{pivot_index}",
-            "title": f"{category} × {measure} — pivot summary",
+            "title": f"{measure} by {category} — pivot summary",
             "spec": None, "filters": [], "page": "Segments", "display_type": "table",
-            "table_columns": ["Segment", "Records", f"Total {measure}", f"Average {measure}"],
+            "table_columns": columns,
             "table_rows": table_rows,
         })
         page_counts["Segments"] += 1
 
+    widgets = widgets[:MAX_DASHBOARD_WIDGETS]
     if not widgets:
         raise HTTPException(422, "The dataset does not contain suitable fields for automatic charts. Review its schema and try the manual chart builder.")
 
-    dashboard_name = f"{ds.name} — Analyst dashboard"
+    findings = analysis.get("business_insights", [])[:7]
+    recommendations = analysis.get("recommendations", [])[:6]
+    # Calculate each answer independently from the dataset; never reuse a loosely
+    # keyword-matched insight as if it answered a different question.
+    question_answers = analyze_business_questions(frame, questions, body.row_grain, findings)
+    findings.extend({
+        "id": item["id"], "kind": "question_answer", "question": item["question"],
+        "title": f"Question {index}: {item['question']}",
+        "evidence": " ".join(item.get("evidence", [])), "evidence_items": item.get("evidence", []),
+        "interpretation": item.get("interpretation", ""),
+        "answer": item.get("answer", ""),
+        "status": item.get("status", "insufficient_evidence"),
+        "limitations": item.get("limitations", []),
+        "visuals": item.get("visuals", []),
+        "recommendation": item.get("recommendation", ""),
+        "calculation": item.get("calculation", ""), "method": item.get("method", ""),
+        "sample_size": item.get("sample_size"),
+        "missing_terms": item.get("missing_terms", []), "suggested_questions": item.get("suggested_questions", []),
+        "related_findings": [],
+    } for index, item in enumerate(question_answers, 1))
+    # Add compact, question-linked evidence tables to the dashboard. Static tables
+    # preserve the exact denominators and rates used in each written answer.
+    for q_index, answer_item in enumerate(question_answers, 1):
+        for visual_index, visual in enumerate(answer_item.get("visuals", []), 1):
+            if len(widgets) >= MAX_DASHBOARD_WIDGETS:
+                break
+            if visual.get("type") != "table" or not visual.get("columns") or not visual.get("rows"):
+                continue
+            if any(w.get("title") == visual.get("title") for w in widgets):
+                continue   # two questions can need the same evidence table; show it once
+            table_widget = {
+                "id": f"question-{q_index}-evidence-{visual_index}",
+                "title": str(visual.get("title") or f"Evidence for question {q_index}")[:120],
+                "spec": None, "filters": [], "page": "Question evidence",
+                "display_type": "table",
+                "table_columns": visual["columns"][:20],
+                "table_rows": visual["rows"][:500],
+            }
+            try:
+                validate_widgets(frame, ds.schema_json, [table_widget], [])
+            except DataError:
+                continue
+            widgets.append(table_widget)
+    # Save the complete widget list exactly once, after every widget (charts, pivots, evidence tables) exists.
+    # JSON columns do not notice in-place edits to a list that was already assigned and flushed.
+    dashboard_name = _fit_name(ds.name, " — Analyst dashboard", 120)
     dashboard = db.scalar(select(Dashboard).where(
         Dashboard.owner_id == user.id, Dashboard.dataset_id == ds.id, Dashboard.name == dashboard_name
     ))
     if dashboard:
-        dashboard.widgets = widgets
+        dashboard.widgets = list(widgets)
         dashboard.filters = []
     else:
-        dashboard = Dashboard(owner_id=user.id, dataset_id=ds.id, name=dashboard_name, widgets=widgets, filters=[])
+        dashboard = Dashboard(owner_id=user.id, dataset_id=ds.id, name=dashboard_name, widgets=list(widgets), filters=[])
         db.add(dashboard)
     db.flush()
-
-    findings = analysis.get("business_insights", [])[:7]
-    recommendations = analysis.get("recommendations", [])[:6]
     quality = analysis.get("data_quality", {})
     for item in quality.get("issues", [])[:20]:
         pending_decisions.append({
@@ -1195,14 +1440,16 @@ def auto_build_analyst_workspace(
 
     row_count = analysis.get("dataset", {}).get("rows", ds.n_rows)
     num_cols = analysis.get("dataset", {}).get("columns", ds.n_cols)
-    question = body.business_question or "What are the most important business performance patterns, opportunities and risks in this dataset?"
+    question = body.business_question or (questions[0] if questions else "")
     executive_summary = (
         f"This automated analyst run reviewed {row_count:,} records across {num_cols} fields in '{ds.name}'. "
-        f"prepared {len(widgets)} validated visual(s) across {len({w['page'] for w in widgets})} dashboard page(s), "
-        f"and generated {len(findings)} business finding(s) with {len(recommendations)} practical recommendation(s). "
-        "Findings describe observed performance, contribution, segment differences and trends; they are descriptive and do not establish causation."
+        f"Prepared {len(widgets)} validated visual(s) across {len({w['page'] for w in widgets})} dashboard page(s), "
+        f"and generated {len([f for f in findings if f.get('kind') != 'question_answer'])} business finding(s), {len(question_answers)} question-specific answer(s) and {len(recommendations)} practical recommendation(s). "
+        "Findings describe observed performance, contribution, segment differences and trends; they are descriptive and do not establish causation. "
+        + (f"The analyst supplied {len(questions)} business question(s); question-specific responses are included where matching evidence exists. " if questions else "No business question was supplied; this run is exploratory. ")
+        + ("The unit of analysis was supplied by the analyst." if body.row_grain.strip() else "The unit of analysis was not confirmed by the analyst.")
     )
-    report_title = f"{ds.name} — Automated analysis report"
+    report_title = _fit_name(ds.name, " — Automated analysis report", 160)
     report = db.scalar(select(AnalysisReport).where(
         AnalysisReport.owner_id == user.id, AnalysisReport.dataset_id == ds.id, AnalysisReport.title == report_title
     ))
@@ -1229,7 +1476,7 @@ def auto_build_analyst_workspace(
         "dashboard": {"id": dashboard.id, "name": dashboard.name, "pages": sorted({w["page"] for w in widgets}), "widgets": len(widgets)},
         "report": {"id": report.id, "title": report.title},
         "applied_steps": applied_steps, "pending_decisions": pending_decisions,
-        "analysis_summary": {"findings": len(findings), "recommendations": len(recommendations), "quality_issues": quality.get("issue_count", 0)},
+        "analysis_summary": {"findings": len([f for f in findings if f.get("kind") != "question_answer"]), "recommendations": len(recommendations), "question_answers": len(question_answers), "quality_issues": quality.get("issue_count", 0)},
         "generated_at": datetime.now(UTC).isoformat(),
     }
 

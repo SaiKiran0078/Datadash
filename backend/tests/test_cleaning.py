@@ -57,3 +57,30 @@ def test_numeric_custom_fill_rejects_unknown_string():
     frame = pd.DataFrame({"amount": [10.0, None, 30.0]})
     with pytest.raises(DataError, match="valid numeric replacement"):
         _clean_frame(frame, [{"type": "fill_missing", "column": "amount", "strategy": "value", "value": "Unknown"}])
+
+
+# ---- 6.0.26 regression tests ------------------------------------------------
+def _bool_frame():
+    import pandas as pd
+    return pd.DataFrame({
+        "active": pd.array([True, None, False, True], dtype="boolean"),
+        "score": [10.0, None, 30.0, 40.0],
+        "city": pd.array(["Pune", "Goa", None, "Goa"], dtype="string"),
+    })
+
+
+def test_boolean_custom_fill_accepts_yes_no():
+    out, log = _clean_frame(_bool_frame(), [{"type": "fill_missing", "column": "active", "strategy": "value", "value": "yes"}])
+    assert out["active"].isna().sum() == 0
+    assert bool(out["active"].iloc[1]) is True
+    assert log[0]["cells_filled"] == 1
+
+
+def test_invalid_outlier_factor_is_a_data_error():
+    with pytest.raises(DataError):
+        _clean_frame(_bool_frame(), [{"type": "remove_outliers", "column": "score", "factor": "abc"}])
+
+
+def test_replace_value_requires_a_value_to_find():
+    with pytest.raises(DataError):
+        _clean_frame(_bool_frame(), [{"type": "replace_value", "column": "city"}])

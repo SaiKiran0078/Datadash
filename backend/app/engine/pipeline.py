@@ -3,12 +3,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import re
+
 import pandas as pd
 
 from .errors import DataError
 from .inference import analyze_frame, convert, infer_kind, normalize_frame
 from .loader import load_upload
 from .profile import profile_frame
+from .semantic import analyze_semantics
 
 
 @dataclass
@@ -41,8 +44,28 @@ def ingest(filename: str, content: bytes, **limits) -> Ingested:
             parse_diagnostics.append({"column": column, "detected_type": kind, "count": count,
                                       "sample_values": sample,
                                       "recommendation": "Review the source values and locale/format. Correct only confirmed invalid entries; do not replace them with zero or an arbitrary value."})
+    # Flag date-format declarations that conflict with observed values (e.g. a
+    # DD/MM header containing 10/15/2018). Parsing follows the observed data,
+    # while the warning asks the analyst to confirm the source convention.
+    for column in cleaned.columns:
+        if not re.search(r"date|time", str(column), re.I):
+            continue
+        hint = str(column).lower()
+        if "dd/mm" in hint or "dd-mm" in hint:
+            values = cleaned[column].dropna().astype(str)
+            parts = values.str.extract(r"^\s*(\d{1,2})[-/.](\d{1,2})[-/.]\d{2,4}")
+            first = pd.to_numeric(parts[0], errors="coerce")
+            second = pd.to_numeric(parts[1], errors="coerce")
+            conflict = int((second > 12).sum())
+            if conflict:
+                parse_diagnostics.append({
+                    "column": column, "detected_type": "datetime", "count": conflict,
+                    "sample_values": [{"row": int(i) + 1, "value": str(v)[:120]} for i, v in values[second > 12].head(5).items()],
+                    "recommendation": "The column name declares day-first dates, but some values have a second component above 12. The observed values imply month-first parsing; confirm the source format before relying on date trends."
+                })
     frame, schema = analyze_frame(cleaned)
     profile = profile_frame(frame, schema)
+    profile["semantic_analysis"] = analyze_semantics(frame, schema)
     profile["ingestion_diagnostics"] = parse_diagnostics
     if parse_diagnostics:
         notes.append(f"Detected {sum(x['count'] for x in parse_diagnostics):,} value(s) that could not be parsed into their inferred data types; see the data-quality diagnostics.")

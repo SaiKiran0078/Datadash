@@ -1,7 +1,7 @@
+import { freezeCharts } from "../utils/printCharts.js";
 import { useCallback, useEffect, useState } from "react";
 import { Link, useLocation, useParams } from "react-router-dom";
 import api, { errorMessage } from "../api/client.js";
-import ChartCard from "../components/ChartCard.jsx";
 import AnalyticalDashboard from "../components/AnalyticalDashboard.jsx";
 import FilterBar from "../components/FilterBar.jsx";
 import { appendFilterHistory, removeColumnFilters, toggleMonthFilter, toggleValueFilter } from "../utils.js";
@@ -13,6 +13,7 @@ export default function DashboardPage() {
   const [schema, setSchema] = useState([]);
   const [datasetInfo, setDatasetInfo] = useState(null);
   const [analysis, setAnalysis] = useState(null);
+  const [questionAnswers, setQuestionAnswers] = useState([]);
   const [analysisLoading, setAnalysisLoading] = useState(true);
   const [data, setData] = useState({});
   const [interactiveSummary, setInteractiveSummary] = useState(null);
@@ -63,6 +64,11 @@ export default function DashboardPage() {
           if (live) setAnalysisLoading(false);
           // Analyst insights are supplemental; saved dashboard visuals remain usable.
         });
+        api.get(`/datasets/${d.dataset_id}/reports`).then((response) => {
+          if (!live) return;
+          const report = (response.data.reports || []).find((item) => (item.findings || []).some((finding) => finding.kind === "question_answer"));
+          setQuestionAnswers((report?.findings || []).filter((finding) => finding.kind === "question_answer"));
+        }).catch(() => { if (live) setQuestionAnswers([]); });
         // Each section paints as soon as its own request completes.
       } catch (err) {
         if (live) setError(errorMessage(err));
@@ -76,6 +82,25 @@ export default function DashboardPage() {
     window.addEventListener("afterprint", finishPrint);
     return () => window.removeEventListener("afterprint", finishPrint);
   }, []);
+
+  useEffect(() => {
+    if (!printingAll) return undefined;
+    let cancelled = false;
+    const waitForPaint = () => new Promise((resolve) => window.requestAnimationFrame(resolve));
+    (async () => {
+      try {
+        if (document.fonts?.ready) await document.fonts.ready;
+      } catch {
+        // A font download failure must not block report export.
+      }
+      await waitForPaint();
+      await waitForPaint();
+      freezeCharts();            // undistorted chart images, decoded before the print dialog opens
+      await waitForPaint();
+      if (!cancelled) window.print();
+    })();
+    return () => { cancelled = true; };
+  }, [printingAll]);
 
   const edit = (patch) => { setDash({ ...dash, ...patch }); setDirty(true); };
 
@@ -158,12 +183,37 @@ export default function DashboardPage() {
   if (!dash) return error ? <div className="card"><p className="error">{error}</p><Link to="/dashboards">Back</Link></div> : <p className="muted">Loading...</p>;
 
   const link = dash.share_token ? `${window.location.origin}/s/${dash.share_token}` : "";
-  const dashboardPages = [...new Set((dash.widgets || []).map((w) => w.page || "Overview"))];
+  const savedPageNames = [...new Set((dash.widgets || []).map((widget) => widget.page || "Overview"))];
+  const reportRows = interactiveSummary?.rows ?? datasetInfo?.profile?.rows ?? datasetInfo?.rows ?? analysis?.dataset?.rows ?? 0;
+  const reportFields = datasetInfo?.schema?.length ?? datasetInfo?.profile?.columns ?? 0;
+  const reportPageCount = new Set(["Overview", "Performance", "Trends", "Insights", ...savedPageNames]).size;
+  const reportFilterSummary = activeFilters.length
+    ? activeFilters.map((filter) => `${filter.column} ${filter.op} ${Array.isArray(filter.value) ? filter.value.join(" to ") : String(filter.value ?? "")}`).join(" · ")
+    : "All dashboard records";
+  const reportFinancialSummary = interactiveSummary?.financial_summary;
+  const reportSnapshot = reportFinancialSummary
+    ? [
+        { label: "Total revenue", value: reportFinancialSummary.revenue_total },
+        { label: reportFinancialSummary.profit_method === "reported" ? "Reported profit" : "Calculated profit", value: reportFinancialSummary.profit_total },
+        ...(reportFinancialSummary.calculated_profit_total != null && reportFinancialSummary.profit_method === "reported" ? [{ label: "Formula-derived profit (comparison)", value: reportFinancialSummary.calculated_profit_total }] : []),
+        { label: "Weighted profit margin", value: reportFinancialSummary.margin_pct, suffix: "%" },
+      ]
+    : (analysis?.kpis || []).filter((metric) => metric.aggregation !== "count").slice(0, 3).map((metric) => ({
+        label: metric.label,
+        value: metric.value,
+        suffix: metric.aggregation === "rate" ? "%" : "",
+      }));
 
-  function exportFullPdf() {
-    setPrintingAll(true);
-    // Let React mount every dashboard page and Chart.js measure its print canvas first.
-    window.setTimeout(() => window.print(), 700);
+  async function exportFullPdf() {
+    setError("");
+    try {
+      // Refresh all saved visual data for the currently selected dashboard filters
+      // before mounting the complete print-only report.
+      await loadData(activeFilters);
+      setPrintingAll(true);
+    } catch (err) {
+      setError(errorMessage(err));
+    }
   }
 
   async function exportPlatform(platform) {
@@ -188,12 +238,13 @@ export default function DashboardPage() {
 
   return (
     <>
+      <div className="dashboard-live-view">
       <Link to="/dashboards" className="muted small no-print">← All dashboards</Link>
       <div className="dashboard-header">
         <div className="dashboard-title-row"><div><span className="eyebrow">DASHBOARD WORKSPACE</span><input className="title-input no-print" aria-label="Dashboard name" value={dash.name} maxLength={120} onChange={(e) => edit({ name: e.target.value })} /><h1 className="print-only">{dash.name}</h1><p className="muted small">{datasetInfo?.name || "Dataset insights"} · Live from your saved dataset</p></div></div>
         <div className="dashboard-actions no-print">
           <button className="btn" disabled={!dirty} onClick={save}>{dirty ? "Save changes" : "✓ Saved"}</button>
-          <button className="btn btn-outline" onClick={exportFullPdf}>↓ Export full PDF</button>
+          <button className="btn btn-outline" disabled={!datasetInfo || analysisLoading} onClick={exportFullPdf}>↓ Export full PDF</button>
           <button className="btn btn-outline" disabled={!!exporting} onClick={() => exportPlatform("powerbi-project")}>{exporting === "powerbi-project" ? "Preparing Power BI…" : "↗ Export to Power BI (.pbip)"}</button>
           <button className="btn btn-outline" disabled={!!exporting} onClick={() => exportPlatform("tableau")}>{exporting === "tableau" ? "Preparing Tableau…" : "↗ Export to Tableau"}</button>
           <button className="btn btn-outline" disabled={!!exporting} onClick={() => exportPlatform("excel")}>{exporting === "excel" ? "Preparing Excel…" : "Excel workbook"}</button>
@@ -242,17 +293,65 @@ export default function DashboardPage() {
         savedData={data}
         onRemoveWidget={(widgetId) => edit({ widgets: dash.widgets.filter((widget) => widget.id !== widgetId) })}
       />}
-            {printingAll && dash.widgets.length > 0 && <div className="dashboard-print-all" aria-hidden="true">
-        <h2 className="print-dashboard-title">{dash.name} — Complete dashboard</h2>
-        <p className="print-dashboard-subtitle">{datasetInfo?.name || "Dataset"} · All analysis pages · Generated {new Date().toLocaleString()}</p>
-        {dashboardPages.map((page) => <section className="dashboard-print-page" key={page}>
-          <div className="dashboard-print-page-heading"><span className="eyebrow">ANALYSIS PAGE</span><h2>{page}</h2></div>
-          <div className="grid charts">{dash.widgets.filter((w) => (w.page || "Overview") === page).map((w) => w.display_type === "table" ? <section className="card dashboard-pivot-card" key={w.id}>
-            <header><span className="eyebrow">PIVOT SUMMARY</span><h3>{w.title}</h3></header>
-            <div className="table-wrap dashboard-pivot-scroll"><table><thead><tr>{(w.table_columns || []).map((column) => <th key={column}>{column}</th>)}</tr></thead><tbody>{(data[w.id]?.table_rows || w.table_rows || []).map((row, ri) => <tr key={ri}>{(w.table_columns || []).map((column) => <td key={column}>{typeof row[column] === "number" ? Number(row[column]).toLocaleString("en-IN", { maximumFractionDigits: 2 }) : String(row[column] ?? "—")}</td>)}</tr>)}</tbody></table></div>
-          </section> : <ChartCard key={w.id} title={w.title} subtitle={w.page || "Analysis"} type={w.spec?.type || "bar"} data={data[w.id]?.data} printMode />)}</div>
-        </section>)}
-      </div>}
+      </div>
+
+      {printingAll && datasetInfo && <main className="dashboard-pdf-report" aria-label="Complete DataDash PDF report">
+        <header className="dashboard-report-cover">
+          <span className="eyebrow">DATADASH · ANALYTICS REPORT</span>
+          <h1>{dash.name} — Complete dashboard report</h1>
+          <p>{datasetInfo.name || "Dataset analysis"} · Generated {new Date().toLocaleString("en-IN")}</p>
+          <div className="dashboard-report-meta-grid">
+            <article><strong>{Number(reportRows).toLocaleString("en-IN")}</strong><span>Records in current dashboard scope</span></article>
+            <article><strong>{Number(reportFields).toLocaleString("en-IN")}</strong><span>Dataset fields</span></article>
+            <article><strong>{(dash.widgets || []).length.toLocaleString("en-IN")}</strong><span>Saved dashboard visuals & tables</span></article>
+            <article><strong>{reportPageCount.toLocaleString("en-IN")}</strong><span>Report sections</span></article>
+          </div>
+          <div className="dashboard-report-scope"><strong>Filter scope:</strong> {reportFilterSummary}</div>
+          {reportSnapshot.length > 0 && <section className="dashboard-report-snapshot">
+            <div className="dashboard-report-snapshot-heading"><span className="eyebrow">EXECUTIVE SNAPSHOT</span><span>Current dashboard scope</span></div>
+            <div className="dashboard-report-snapshot-grid">{reportSnapshot.map((metric) => <article key={metric.label}>
+              <strong>{metric.value == null || !Number.isFinite(Number(metric.value)) ? "—" : Number(metric.value).toLocaleString("en-IN", { maximumFractionDigits: 2 })}{metric.suffix || ""}</strong>
+              <span>{metric.label}</span>
+            </article>)}</div>
+          </section>}
+          <p className="dashboard-report-method-note">Dashboard KPIs and saved visuals use the active filter scope. Dataset-level findings and recommendations retain the full analysis baseline. Potential duplicate rows are preserved unless explicitly removed during data preparation.</p>
+          {reportFinancialSummary?.cost_mismatches > 0 && <p className="dashboard-report-method-note dashboard-report-cost-warning">Cost reconciliation: recorded {reportFinancialSummary.recorded_cost_column || "total cost"} differs from quantity × unit cost in {Number(reportFinancialSummary.cost_mismatches).toLocaleString("en-IN")} row(s). Reported profit remains the primary source measure; formula-derived profit is shown separately for comparison. Review flagged rows before financial decisions.</p>}
+          <p className="dashboard-report-contents"><strong>Included:</strong> Overview · Performance · Trends · Insights & Recommendations · saved visuals · pivot summaries.</p>
+        </header>
+
+        {location.state?.autoRun && <section className="dashboard-report-run-summary">
+          <span className="eyebrow">AUTOMATED ANALYST RUN</span>
+          <h2>Pipeline summary</h2>
+          <p>{location.state.autoRun.dataset.rows.toLocaleString("en-IN")} records · {location.state.autoRun.dashboard.widgets} saved visuals · {location.state.autoRun.dashboard.pages.length} dashboard pages</p>
+          <div className="dashboard-report-run-steps">{location.state.autoRun.applied_steps.map((step, index) => <article key={`${step.step}-${index}`}><strong>{step.step}</strong><span>{step.detail}</span></article>)}</div>
+          {location.state.autoRun.pending_decisions?.length > 0 && <p className="muted small">{location.state.autoRun.pending_decisions.length} data-quality decision(s) remain for analyst review. No missing values, duplicates or outliers were silently removed.</p>}
+        </section>}
+
+        {questionAnswers.length > 0 && <section className="dashboard-report-run-summary dashboard-report-question-answers">
+          <span className="eyebrow">ANALYST BUSINESS QUESTIONS</span>
+          <h2>Questions & evidence-based answers</h2>
+          {questionAnswers.map((item, index) => <article key={item.id || index}>
+            <h3>Q{index + 1}. {item.question}</h3>
+            <p>{item.answer || item.evidence || "No answer was generated."}</p>
+            {item.evidence && <p className="muted small"><strong>Evidence:</strong> {item.evidence}</p>}
+            {item.interpretation && <p>{item.interpretation}</p>}
+            {item.limitations?.length > 0 && <p className="muted small"><strong>Limitations:</strong> {item.limitations.join(" ")}</p>}
+            {item.recommendation && <p><strong>Suggested next step:</strong> {item.recommendation}</p>}
+          </article>)}
+        </section>}
+        <AnalyticalDashboard
+          datasetInfo={datasetInfo}
+          analysis={analysis}
+          analysisLoading={analysisLoading}
+          summary={interactiveSummary}
+          filters={activeFilters}
+          onFilter={() => {}}
+          onReset={() => {}}
+          savedWidgets={dash.widgets || []}
+          savedData={data}
+          reportMode
+        />
+      </main>}
     </>
   );
 }

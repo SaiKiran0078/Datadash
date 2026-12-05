@@ -23,7 +23,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     engine = make_engine(settings.database_url)
     Base.metadata.create_all(engine)
 
-    app = FastAPI(title="DataDash API", version="6.0.11", docs_url="/api/docs", openapi_url="/api/openapi.json")
+    app = FastAPI(title="DataDash API", version="6.0.29", docs_url="/api/docs", openapi_url="/api/openapi.json")
     app.state.settings = settings
     app.state.engine = engine
     app.state.session_factory = sessionmaker(engine, expire_on_commit=False)
@@ -47,6 +47,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault("X-Frame-Options", "DENY")
+        # API payloads hold private data; never let a shared cache keep them.
+        if request.url.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")
         return response
 
     @app.exception_handler(DataError)

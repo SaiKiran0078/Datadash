@@ -39,7 +39,8 @@ def evaluate_formula(frame: pd.DataFrame, formula: str):
             left, right = visit(node.left), visit(node.right)
             if isinstance(node.op, ast.Pow) and (not isinstance(right, (int, float)) or abs(right) > 8):
                 raise ValueError("Power exponent must be a numeric constant between -8 and 8.")
-            return _BIN[type(node.op)](left, right)
+            with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+                return _BIN[type(node.op)](left, right)
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
             value = visit(node.operand); return value if isinstance(node.op, ast.UAdd) else -value
         if isinstance(node, ast.Compare) and len(node.ops) == 1 and type(node.ops[0]) in _CMP:
@@ -47,9 +48,13 @@ def evaluate_formula(frame: pd.DataFrame, formula: str):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _FUN and not node.keywords:
             args = [visit(arg) for arg in node.args]
             if node.func.id == "round" and len(args) in (1, 2): return round(*args)
-            if len(args) == 1: return _FUN[node.func.id](args[0])
+            if len(args) == 1:
+                with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+                    return _FUN[node.func.id](args[0])
         raise ValueError("Unsupported formula. Use arithmetic, comparisons, and abs(), round(), sqrt() or log().")
     result = visit(tree)
+    if isinstance(result, pd.Series) and result.dtype.kind in "fc":
+        result = result.replace([np.inf, -np.inf], np.nan)   # x/0 and log(0) are "no value", not infinity
     if not hasattr(result, "__len__") or isinstance(result, (str, bytes)):
         result = pd.Series([result] * len(frame), index=frame.index)
     return result

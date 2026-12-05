@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 from pandas.api.types import is_bool_dtype, is_datetime64_any_dtype, is_numeric_dtype
 
-MISSING_TOKENS = {"", "na", "n/a", "nan", "null", "none", "#n/a"}
+MISSING_TOKENS = {"", "na", "n/a", "nan", "null", "none", "#n/a", "#na", "<na>", "nil", "n.a.", "n.a", "-", "--", "\u2014", "\u2013", "?"}
 BOOL_TRUE = {"true", "t", "yes", "y"}
 BOOL_FALSE = {"false", "f", "no", "n"}
 ID_NAME = re.compile(r"(^id$|_id$|^id_|uuid|guid|^index$|^sr\.?\s?no)", re.IGNORECASE)
@@ -25,7 +25,9 @@ def clean_column_names(columns) -> list[str]:
     seen: dict[str, int] = {}
     out = []
     for i, raw in enumerate(columns, start=1):
-        name = re.sub(r"\s+", " ", str(raw)).strip() or f"column_{i}"
+        name = re.sub(r"\s+", " ", str(raw)).strip()
+        if not name or re.fullmatch(r"Unnamed: \d+(_level_\d+)?", name):
+            name = f"column_{i}"
         base, k = name, seen.get(name, 0) + 1
         seen[name] = k
         if k > 1:
@@ -57,13 +59,35 @@ def normalize_frame(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
 
 
 # ---------------------------------------------------------------- parsing helpers
+# Number layouts that settle which character is the decimal mark. "1,234" alone is ambiguous and is read the
+# US way (thousands); a column only switches to decimal-comma when its values leave no doubt ("1,5", "1.234,50").
+_EU_NUMBER = r"^[-+]?\d*,\d{1,2}$|^[-+]?\d{1,3}(\.\d{3})+,\d+$|^[-+]?\d+,\d{4,}$"
+_US_NUMBER = r"^[-+]?\d{1,3}(,\d{3})+\.\d+$|^[-+]?\d+\.\d+$|^[-+]?\d{1,3}(,\d{3}){2,}$"
+
+
+def _uses_decimal_comma(t: pd.Series) -> bool:
+    """True when a column is written the European way (1,5 / 1.234,50) rather than 1,500.50."""
+    values = t.dropna()
+    if values.empty:
+        return False
+    european = values.str.match(_EU_NUMBER).fillna(False)
+    if not european.any():
+        return False
+    return not values.str.match(_US_NUMBER).fillna(False).any()
+
+
 def to_numeric_text(s: pd.Series) -> pd.Series:
-    """'₹1,200' -> 1200.0, '(50)' -> -50.0, '12%' -> 12.0, junk -> NaN."""
+    """'₹1,200' -> 1200.0, '1,5' (decimal comma) -> 1.5, '(50)' -> -50.0, '12%' -> 12.0, junk/inf -> NaN."""
     t = s.astype("string").str.strip()
     negative = t.str.match(r"^\(.*\)$").fillna(False).to_numpy(dtype=bool)
-    t = t.str.replace(r"[()₹$€£¥,%\s]", "", regex=True)
+    t = t.str.replace(r"[()\u20b9$\u20ac\u00a3\u00a5%\s]", "", regex=True)
+    if _uses_decimal_comma(t):
+        t = t.str.replace(".", "", regex=False).str.replace(",", ".", regex=False)
+    else:
+        t = t.str.replace(",", "", regex=False)
     values = pd.to_numeric(t, errors="coerce").to_numpy(dtype="float64", na_value=np.nan)
     values[negative] = -values[negative]
+    values[~np.isfinite(values) & ~np.isnan(values)] = np.nan   # 'inf', '1e999' are not usable measurements
     return pd.Series(values, index=s.index, dtype="float64")
 
 
@@ -94,8 +118,9 @@ def to_datetime_text(s: pd.Series) -> pd.Series:
 
 
 def _has_leading_zero_codes(t: pd.Series) -> bool:
-    """'00123' / '0712' look numeric but are codes (zip, phone) - keep them as text."""
-    return bool(t.str.match(r"^0\d+$").fillna(False).any())
+    """'00123' / '0712' look numeric but are codes (zip, phone), and so do 16+ digit strings (card or account
+    numbers) that a float cannot hold exactly - keep them as text."""
+    return bool(t.str.match(r"^0\d+$|^\d{16,}$").fillna(False).any())
 
 
 # ---------------------------------------------------------------- detection

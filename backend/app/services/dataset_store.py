@@ -6,6 +6,8 @@ unit tests and local callers that do not supply a session factory.
 """
 from __future__ import annotations
 
+import json
+import os
 import re
 import secrets
 import threading
@@ -51,12 +53,26 @@ class DatasetStore:
                 db.close()
             return name
 
-        # Local filesystem fallback for tests and development.
-        frame.to_csv(self._path_for(name), index=False, encoding="utf-8")
+        # Local filesystem fallback for tests and development. Write-then-rename so a crash can never leave a
+        # half-written snapshot under its final name.
+        target = self._path_for(name)
+        tmp = target.with_name(target.name + ".tmp")
+        try:
+            frame.to_csv(tmp, index=False, encoding="utf-8")
+            os.replace(tmp, target)
+        finally:
+            tmp.unlink(missing_ok=True)
         return name
 
     def load(self, dataset) -> pd.DataFrame:
         name = self._validate_name(dataset.stored_name)
+        # Snapshots are immutable (every save gets a new random name), so name + schema identifies the frame.
+        # A cache hit therefore needs neither a database round-trip nor hashing the whole CSV.
+        cache_key = (name, json.dumps(dataset.schema_json, sort_keys=True, default=str))
+        with self._lock:
+            if cache_key in self._cache:
+                self._cache.move_to_end(cache_key)
+                return self._cache[cache_key]
         if self._session_factory is not None:
             db = self._session_factory()
             try:
@@ -65,17 +81,8 @@ class DatasetStore:
                 db.close()
             if content is None:
                 raise FileNotFoundError(f"Dataset content is missing from the database: {name}")
-            cache_key = (name, hash(content))
         else:
-            path = self._path_for(name)
-            stat = path.stat()
-            content = path.read_text(encoding="utf-8")
-            cache_key = (name, stat.st_mtime_ns)
-
-        with self._lock:
-            if cache_key in self._cache:
-                self._cache.move_to_end(cache_key)
-                return self._cache[cache_key]
+            content = self._path_for(name).read_text(encoding="utf-8")
 
         from io import StringIO
         raw = pd.read_csv(StringIO(content), dtype=str, keep_default_na=False, na_values=[""])

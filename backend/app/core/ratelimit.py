@@ -17,6 +17,7 @@ class RateLimiter:
         self._clock = clock
         self._hits: dict[str, deque] = defaultdict(deque)
         self._lock = threading.Lock()
+        self._calls = 0
 
     def allow(self, key: str) -> bool:
         now = self._clock()
@@ -27,9 +28,19 @@ class RateLimiter:
             if len(q) >= self.max_calls:
                 return False
             q.append(now)
-            if not q:  # pragma: no cover
-                del self._hits[key]
+            self._calls += 1
+            if self._calls % 500 == 0:
+                self._prune(now)
             return True
+
+    def _prune(self, now: float) -> None:
+        """Forget clients that have been idle for a full window so the table cannot grow forever."""
+        for key in list(self._hits):
+            q = self._hits[key]
+            while q and now - q[0] >= self.window:
+                q.popleft()
+            if not q:
+                del self._hits[key]
 
     def reset(self) -> None:
         with self._lock:

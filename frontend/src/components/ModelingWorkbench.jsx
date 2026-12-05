@@ -2,28 +2,43 @@ import { useMemo, useState } from "react";
 import api, { errorMessage } from "../api/client.js";
 
 const makeId = () => `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+const ID_LIKE = /(^id$|_id$|id$|customer|account|email|uuid|guid)/i;
+const AVERAGE_LIKE = /(price|rate|rating|score|age|percent|pct|ratio|margin|discount|avg|average|tenure|duration)/i;
+const HEADLINE_LIKE = /(revenue|sales|amount|total|profit|income|spend|cost|premium|claim)/i;
+
+/** Best measure to start a pivot with: a headline quantity, never a 0/1 flag or an ID. */
+function defaultMeasure(numeric, analysis) {
+  const stats = new Map((analysis?.numeric_summary || []).map((x) => [x.column, x]));
+  const isFlag = (name) => { const x = stats.get(name); return x && Number(x.min) === 0 && Number(x.max) === 1; };
+  const usable = numeric.filter((c) => !ID_LIKE.test(c.name) && !isFlag(c.name));
+  return usable.find((c) => HEADLINE_LIKE.test(c.name) && !AVERAGE_LIKE.test(c.name)) || usable[0] || numeric[0];
+}
 
 export default function ModelingWorkbench({ dataset, analysis }) {
   const categorical = useMemo(() => dataset.schema.filter((c) => ["categorical", "boolean", "text", "id"].includes(c.kind)), [dataset.schema]);
   const numeric = useMemo(() => dataset.schema.filter((c) => c.kind === "numeric"), [dataset.schema]);
-  const [rowFields, setRowFields] = useState([categorical.find((c) => !/(^id$|_id$|id$|customer|account|email)/i.test(c.name))?.name || categorical[0]?.name || dataset.schema[0]?.name || ""]);
+  const [rowFields, setRowFields] = useState([categorical.find((c) => c.kind !== "id" && c.kind !== "text" && !ID_LIKE.test(c.name))?.name || categorical.find((c) => !ID_LIKE.test(c.name))?.name || categorical[0]?.name || dataset.schema[0]?.name || ""]);
   const [columnFields, setColumnFields] = useState([]);
-  const [measures, setMeasures] = useState([{ id: makeId(), field: numeric[0]?.name || "", aggregation: "sum" }]);
+  const [measures, setMeasures] = useState(() => { const m = defaultMeasure(numeric, analysis); return [{ id: makeId(), field: m?.name || "", aggregation: m && AVERAGE_LIKE.test(m.name) ? "mean" : "sum" }]; });
   const [rowChoice, setRowChoice] = useState("");
   const [columnChoice, setColumnChoice] = useState("");
-  const [measureChoice, setMeasureChoice] = useState(numeric[1]?.name || numeric[0]?.name || "");
+  const [measureChoice, setMeasureChoice] = useState(() => numeric.find((c) => !ID_LIKE.test(c.name) && c.name !== defaultMeasure(numeric, analysis)?.name)?.name || numeric[0]?.name || "");
   const [pivot, setPivot] = useState(null);
   const [savedPivots, setSavedPivots] = useState([]);
-  const [viewName, setViewName] = useState("Sales summary");
+  const [viewName, setViewName] = useState("Pivot view 1");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [question, setQuestion] = useState("");
   const [answer, setAnswer] = useState(null);
+  const [asking, setAsking] = useState(false);
   const [pivotSearch, setPivotSearch] = useState("");
   const [relationships, setRelationships] = useState(null);
   const [relationshipBusy, setRelationshipBusy] = useState(false);
   const [relationshipError, setRelationshipError] = useState("");
 
+  const promptMeasure = defaultMeasure(numeric, analysis)?.name;
+  const promptCategory = categorical.find((c) => (c.kind === "categorical" || c.kind === "boolean") && !ID_LIKE.test(c.name))?.name;
+  const promptSuggestions = ["Which columns have missing values?", ...(promptMeasure ? [`What is the average ${promptMeasure}?`] : []), ...(promptCategory ? [`What is the distribution of ${promptCategory}?`] : [])];
   const selectedDimensions = [...rowFields, ...columnFields];
   const availableRows = dataset.schema.filter((c) => !selectedDimensions.includes(c.name));
   const availableColumns = categorical.filter((c) => !selectedDimensions.includes(c.name));
@@ -107,25 +122,47 @@ export default function ModelingWorkbench({ dataset, analysis }) {
     const a = document.createElement("a"); a.href = url; a.download = `${dataset.name.replace(/[^a-z0-9-_]/gi, "_")}_pivot.csv`; a.click(); URL.revokeObjectURL(url);
   }
 
-  function ask() {
-    const q = question.trim().toLowerCase();
-    if (!q) return;
+  function localAnswer(q) {
     const numericStats = analysis?.numeric_summary || [];
     const categories = analysis?.category_summary || [];
     const match = [...numericStats, ...categories].find((x) => q.includes(x.column.toLowerCase()));
-    if (/missing|null|blank|empty/.test(q)) {
-      const missing = analysis?.data_quality?.missing_by_column || [];
-      setAnswer({ title: "Missing-value review", body: missing.length ? missing.filter((x) => x.missing > 0).map((x) => `${x.column}: ${x.missing} missing (${x.pct}%).`).join(" ") : "No missing values were found in the current dataset snapshot.", caveat: "Deterministic summary of the current profile; inspect affected records before choosing a treatment." }); return;
-    }
     if (match && "mean" in match) {
-      setAnswer({ title: `${match.column} · descriptive summary`, body: `There are ${match.count} non-empty values and ${match.missing} missing values. Mean ${Number(match.mean).toLocaleString()}, median ${Number(match.median).toLocaleString()}, minimum ${Number(match.min).toLocaleString()}, maximum ${Number(match.max).toLocaleString()}.`, caveat: "Descriptive statistics do not explain causes. Validate units and business definitions before acting." }); return;
+      return { title: `${match.column} · descriptive summary`, body: `There are ${Number(match.count).toLocaleString()} non-empty values and ${Number(match.missing).toLocaleString()} missing values. Mean ${Number(match.mean).toLocaleString()}, median ${Number(match.median).toLocaleString()}, minimum ${Number(match.min).toLocaleString()}, maximum ${Number(match.max).toLocaleString()}.`, caveat: "Calculated from the numeric profile of the current dataset." };
     }
     if (match && match.top_values) {
-      setAnswer({ title: `${match.column} · category mix`, body: match.top_values.slice(0, 5).map((v) => `${v.value}: ${v.count} records (${v.share_pct}%).`).join(" "), caveat: "Category share uses all dataset rows as the denominator." }); return;
+      return { title: `${match.column} · category mix`, body: match.top_values.slice(0, 5).map((v) => `${v.value}: ${Number(v.count).toLocaleString()} records (${v.share_pct}%).`).join(" "), caveat: "Category share uses all dataset rows as the denominator." };
     }
-    const finding = (analysis?.findings || []).find((f) => q.split(/\W+/).some((word) => word.length > 3 && `${f.title} ${f.evidence} ${f.interpretation}`.toLowerCase().includes(word)));
-    if (finding) setAnswer({ title: finding.title, body: `${finding.evidence} ${finding.interpretation}`, caveat: "This finding is generated from descriptive evidence in the current dataset." });
-    else setAnswer({ title: "I need a more specific question", body: `Try asking about a column name, missing values, a category distribution, or one of these measures: ${numericStats.slice(0, 6).map((x) => x.column).join(", ") || "no numeric fields detected"}.`, caveat: "The built-in assistant uses deterministic dataset summaries. A connected language-model provider is not configured in this release." });
+    const finding = (analysis?.findings || analysis?.business_insights || []).find((f) => q.split(/\W+/).some((word) => word.length > 3 && `${f.title} ${f.evidence} ${f.interpretation || f.impact || ""}`.toLowerCase().includes(word)));
+    if (finding) return { title: finding.title, body: `${finding.evidence} ${finding.interpretation || finding.impact || ""}`.trim(), caveat: "This finding is generated from descriptive evidence in the current dataset." };
+    return { title: "I need a more specific question", body: `Try asking about a column name, missing values, a category distribution, or one of these measures: ${numericStats.slice(0, 6).map((x) => x.column).join(", ") || "no numeric fields detected"}.`, caveat: "The built-in assistant uses deterministic dataset calculations. A connected language-model provider is not configured in this release." };
+  }
+
+  async function ask() {
+    const raw = question.trim();
+    const q = raw.toLowerCase();
+    if (!q || asking) return;
+    if (/missing|null|blank|empty/.test(q) && !/average|mean|total|sum|rate/.test(q)) {
+      const missing = (analysis?.data_quality?.missing_by_column || []).filter((x) => x.missing > 0);
+      setAnswer({ title: "Missing-value review", body: missing.length ? missing.map((x) => `${x.column}: ${Number(x.missing).toLocaleString()} missing (${x.pct}%).`).join(" ") : "No missing values were found in the current dataset snapshot.", caveat: "Deterministic summary of the current profile; inspect affected records before choosing a treatment." });
+      return;
+    }
+    setAsking(true);
+    try {
+      // Calculation-backed answers first: every figure is computed from the stored rows.
+      const { data } = await api.post(`/datasets/${dataset.id}/ask`, { question: raw });
+      if (data.status === "evidence_available" && data.answer) {
+        setAnswer({ title: "Answer", body: data.answer, evidence: (data.evidence || []).filter(Boolean).slice(0, 6), caveat: data.interpretation || "Calculated directly from the dataset." });
+      } else if (data.answer && (data.missing_terms?.length || data.suggested_questions?.length)) {
+        // The engine can say precisely what this dataset lacks; that is more useful (and more honest) than a keyword guess.
+        setAnswer({ title: "Not answerable from this dataset", body: data.answer, evidence: (data.evidence || []).filter(Boolean).slice(0, 5), suggestions: data.suggested_questions || [], caveat: "Nothing has been inferred. Ask one of the suggested questions, or choose different fields." });
+      } else {
+        setAnswer(localAnswer(q));
+      }
+    } catch {
+      setAnswer(localAnswer(q));
+    } finally {
+      setAsking(false);
+    }
   }
 
   return <section className="modeling-workbench stack">
@@ -164,7 +201,7 @@ export default function ModelingWorkbench({ dataset, analysis }) {
         {pivot && <div className="pivot-result"><div className="row between wrap"><div><strong>Pivot result</strong><p className="muted tiny">{pivot.rows.length.toLocaleString()} rows shown · {pivot.columns.length} columns</p></div><span className="badge">{pivot.row_count.toLocaleString()} groups</span></div><div className="row between wrap pivot-result-tools"><input aria-label="Filter pivot rows" value={pivotSearch} onChange={(e) => setPivotSearch(e.target.value)} placeholder="Filter results…"/><div className="row wrap"><input className="pivot-view-name" value={viewName} onChange={(e) => setViewName(e.target.value)} aria-label="Saved pivot view name"/><button className="btn btn-outline small" onClick={savePivotView}>＋ Save view</button><button className="btn btn-outline small" onClick={exportPivot}>↓ Export CSV</button></div></div><div className="pivot-scroll" role="region" aria-label="Pivot table results" tabIndex="0"><table className="pivot-table"><thead><tr>{pivot.columns.map((c) => <th key={c}>{c}</th>)}</tr></thead><tbody>{pivot.rows.filter((r) => !pivotSearch || pivot.columns.some((c) => String(r[c] ?? "").toLowerCase().includes(pivotSearch.toLowerCase()))).map((r, i) => <tr key={i}>{pivot.columns.map((c) => <td key={c}>{typeof r[c] === "number" ? r[c].toLocaleString(undefined,{maximumFractionDigits:2}) : String(r[c] ?? "—")}</td>)}</tr>)}</tbody></table></div>{pivot.truncated && <p className="muted small">Showing up to 500 groups. Refine dimensions or filters to narrow the result.</p>}</div>}
         {savedPivots.length > 0 && <section className="saved-pivots"><div className="row between"><strong>Saved pivot views</strong><span className="badge">{savedPivots.length}</span></div><p className="muted tiny">Saved in this workspace session. Export CSV to retain results outside the current session.</p><div className="saved-pivot-list">{savedPivots.map((view) => <article key={view.id}><button className="saved-pivot-open" onClick={() => { setPivot(view.result); setViewName(view.name); setPivotSearch(""); }}>{view.name}<small>{view.result.row_count} groups · {view.savedAt}</small></button><button className="btn btn-ghost small" title={`Delete ${view.name}`} onClick={() => setSavedPivots((v) => v.filter((x) => x.id !== view.id))}>Remove</button></article>)}</div></section>}
       </section>
-      <section className="card copilot-panel"><div className="panel-kicker">INSIGHT ASSISTANT · DATA-GROUNDED</div><h3>Ask about this dataset</h3><p className="muted small">Ask about a field, missing values or a finding. Answers are calculated from the dataset profile and analysis results.</p><div className="assistant-prompts">{["Which columns have missing values?", `Summarise ${numeric[0]?.name || "the numeric measures"}`, `What is the distribution of ${categorical[0]?.name || "categories"}?`].map((p) => <button className="prompt-chip" key={p} onClick={() => setQuestion(p)}>{p}</button>)}</div><div className="row assistant-input"><input value={question} onChange={(e) => setQuestion(e.target.value)} onKeyDown={(e) => e.key === "Enter" && ask()} placeholder="Ask about revenue, ratings, missing values…"/><button className="btn" onClick={ask}>Ask</button></div>{answer && <article className="assistant-answer"><strong>{answer.title}</strong><p>{answer.body}</p><small>{answer.caveat}</small></article>}<div className="assistant-footnote">No external AI service is connected. Responses are deterministic and auditable.</div></section>
+      <section className="card copilot-panel"><div className="panel-kicker">INSIGHT ASSISTANT · DATA-GROUNDED</div><h3>Ask about this dataset</h3><p className="muted small">Ask about a field, missing values or a finding. Answers are calculated from the dataset profile and analysis results.</p><div className="assistant-prompts">{promptSuggestions.map((p) => <button className="prompt-chip" key={p} onClick={() => setQuestion(p)}>{p}</button>)}</div><div className="row assistant-input"><input value={question} onChange={(e) => setQuestion(e.target.value)} onKeyDown={(e) => e.key === "Enter" && ask()} placeholder="e.g. What is the average monthly charge? Which segment has the highest churn?"/><button className="btn" onClick={ask} disabled={asking || !question.trim()}>{asking ? "Asking…" : "Ask"}</button></div>{asking && <p className="muted small" role="status">Calculating from the dataset…</p>}{answer && !asking && <article className="assistant-answer" aria-live="polite"><strong>{answer.title}</strong><p>{answer.body}</p>{answer.evidence?.length > 0 && <ul className="assistant-evidence">{answer.evidence.map((line) => <li key={line}>{line}</li>)}</ul>}{answer.suggestions?.length > 0 && <div className="assistant-prompts">{answer.suggestions.map((text) => <button type="button" key={text} className="prompt-chip" onClick={() => { setQuestion(text); }}>{text}</button>)}</div>}<small>{answer.caveat}</small></article>}<div className="assistant-footnote">No external AI service is connected. Responses are deterministic and auditable.</div></section>
     </div>
   </section>;
 }

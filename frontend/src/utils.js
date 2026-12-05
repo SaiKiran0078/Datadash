@@ -85,3 +85,24 @@ export function downloadDataUrl(dataUrl, filename) {
 }
 
 export const slug = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "chart";
+
+/** "1 recommendation", "2 recommendations". */
+export function plural(count, singular, pluralForm = `${singular}s`) {
+  return `${Number(count).toLocaleString("en-IN")} ${Number(count) === 1 ? singular : pluralForm}`;
+}
+
+/** Chart/KPI value text that keeps precision for small numbers (0.16 must not become 0.2). */
+export function formatChartValue(value, { percent = false } = {}) {
+  if (value == null || value === "") return "";
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "";
+  const abs = Math.abs(n);
+  const digits = abs >= 1000 ? 0 : abs >= 100 ? 1 : abs >= 10 ? 1 : abs >= 1 ? 2 : abs === 0 ? 0 : 3;
+  const text = n.toLocaleString("en-IN", { maximumFractionDigits: digits });
+  return percent ? `${text}%` : text;
+}
+
+/** A dataset labelled "... rate (%)" or "... share (%)" holds percentages. */
+export function isPercentLabel(label) {
+  return /\(%\)|\bpercent(age)?\b/i.test(String(label || ""));
+}

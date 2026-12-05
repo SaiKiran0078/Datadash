@@ -10,8 +10,16 @@ import SharedDashboard from "./pages/SharedDashboard.jsx";
 import AnalystWorkflow from "./pages/AnalystWorkflow.jsx";
 
 function Protected({ children }) {
-  const { user, loading } = useAuth();
+  const { user, loading, unreachable, retry } = useAuth();
   if (loading) return <p className="center muted">Loading...</p>;
+  if (!user && unreachable) {
+    return (
+      <div className="center">
+        <p className="muted">DataDash could not reach the server. It may be starting up - please try again in a few seconds.</p>
+        <button className="btn" onClick={retry}>Try again</button>
+      </div>
+    );
+  }
   return user ? children : <Navigate to="/login" replace />;
 }
 

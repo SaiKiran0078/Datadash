@@ -15,6 +15,11 @@ def present(report: AnalysisReport) -> dict:
         "dataset_id": report.dataset_id,
         "title": report.title,
         "business_question": report.business_question,
+        "business_questions": list(dict.fromkeys(
+            str(item.get("question", "")).strip()
+            for item in (report.findings or [])
+            if item.get("kind") == "question_answer" and str(item.get("question", "")).strip()
+        )) or ([report.business_question] if report.business_question else []),
         "audience": report.audience,
         "row_grain": report.row_grain,
         "executive_summary": report.executive_summary,

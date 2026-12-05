@@ -71,9 +71,13 @@ def render_widgets(frame: pd.DataFrame, schema: list[dict], widgets: list[dict],
                 ]
         else:
             try:
+                if not w.get("spec"):
+                    raise DataError("This chart has no saved specification.")
                 data = build_chart(frame, schema, w["spec"], widget_filters(dashboard_filters, w))
             except DataError as exc:
                 data = {"error": str(exc)}
+            except (KeyError, TypeError, ValueError) as exc:  # stale widget (e.g. column removed by undo)
+                data = {"error": f"This chart could not be drawn: {exc}"}
             table_columns, table_rows = [], []
         out.append({"id": w["id"], "title": w["title"], "spec": w.get("spec"), "page": w.get("page", "Overview"),
                     "display_type": display_type, "table_columns": table_columns, "table_rows": table_rows, "data": data})

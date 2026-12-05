@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -71,9 +71,10 @@ class DashboardIn(BaseModel):
 
 class AutoBuildRequest(BaseModel):
     business_question: str = Field(default="", max_length=1200)
+    business_questions: list[Annotated[str, Field(max_length=1200)]] = Field(default_factory=list, max_length=10)
     audience: str = Field(default="Business stakeholders", max_length=300)
     row_grain: str = Field(default="", max_length=500)
-    apply_safe_text_trim: bool = True
+    apply_safe_text_trim: bool = False
 
 
 class DatasetRename(BaseModel):
@@ -82,6 +83,11 @@ class DatasetRename(BaseModel):
 
 class RowsRequest(BaseModel):
     filters: list[FilterIn] = Field(default_factory=list, max_length=10)
+
+
+class AskRequest(BaseModel):
+    """One natural-language question about a dataset; answered by calculation, never by text search."""
+    question: str = Field(min_length=3, max_length=500)
 
 
 class CleanRequest(BaseModel):

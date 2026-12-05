@@ -36,6 +36,8 @@ def _need_column(kinds: dict, name, what="column") -> str:
 
 # ------------------------------------------------------------------ filters
 def _coerce(value, kind: str):
+    if isinstance(value, (list, tuple, set, dict)):
+        raise DataError(f"Invalid value {value!r} for a {kind} column") from None
     try:
         if kind == "numeric":
             return float(value)
@@ -43,6 +45,8 @@ def _coerce(value, kind: str):
             ts = pd.to_datetime(value)
             if pd.isna(ts):
                 raise ValueError
+            if ts.tzinfo is not None:  # the stored column is tz-naive UTC
+                ts = ts.tz_convert("UTC").tz_localize(None)
             return ts
         if kind == "boolean":
             low = str(value).strip().lower()
@@ -72,6 +76,8 @@ def apply_filters(df: pd.DataFrame, schema: list[dict], filters: list[dict] | No
         if op == "contains":
             if kind not in ("categorical", "text", "id"):
                 raise DataError('"contains" only works on text columns.')
+            if value is None or str(value) == "":
+                raise DataError('"contains" needs a value to look for.')
             hit = s.str.contains(str(value), case=False, regex=False)
         elif op == "in":
             if not isinstance(value, list) or not value or len(value) > MAX_IN_VALUES:
@@ -144,11 +150,12 @@ def _scatter(df, kinds, spec) -> dict:
     source = df[[x, y]]
     pts = source.dropna()
     corr = float(pts[x].corr(pts[y])) if len(pts) > 2 else None
-    sampled = len(pts) > MAX_SCATTER_POINTS
+    complete = len(pts)            # complete records, counted before any display sampling
+    sampled = complete > MAX_SCATTER_POINTS
     if sampled:  # deterministic, evenly spaced sample so the same request gives the same picture
         pts = pts.iloc[np.linspace(0, len(pts) - 1, MAX_SCATTER_POINTS).astype(int)]
     return {"points": [{"x": a, "y": b} for a, b in zip(pts[x], pts[y])],
-            "meta": {"x": x, "y": y, "rows_used": len(pts), "rows_excluded_missing": int(len(source) - len(pts)), "sampled": sampled, "correlation": corr}}
+            "meta": {"x": x, "y": y, "rows_used": complete, "rows_excluded_missing": int(len(source) - complete), "points_shown": len(pts), "sampled": sampled, "correlation": corr}}
 
 
 def _grouped(df, kinds, spec, ctype) -> dict:

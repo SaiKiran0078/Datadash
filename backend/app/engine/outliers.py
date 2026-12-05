@@ -50,5 +50,11 @@ def find_outliers(df: pd.DataFrame, schema: list[dict], column: str, limit: int 
         "count": int(mask.sum()),
         "lower": bounds[0],
         "upper": bounds[1],
-        "rows": [{"row": int(i) + 1, "value": float(v)} for i, v in hits.items()],
+        "method": "IQR (Tukey fences, 1.5 × IQR)",
+        "rows": [
+            {"row": int(i) + 1, "value": float(v),
+             "context": {str(key): (None if pd.isna(value) else (value.isoformat() if hasattr(value, "isoformat") else value.item() if hasattr(value, "item") else value))
+                         for key, value in df.loc[i].items()}}
+            for i, v in hits.items()
+        ],
     }

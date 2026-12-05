@@ -8,6 +8,7 @@ import FilterBar from "../components/FilterBar.jsx";
 import DataTable from "../components/DataTable.jsx";
 import ModelingWorkbench from "../components/ModelingWorkbench.jsx";
 import { fmt, KIND_LABEL } from "../utils.js";
+import { buildAnalysisReportHtml, downloadAnalysisReport } from "../utils/reportDocument.js";
 
 const STAGES = [
   ["01", "Understand", "Frame the question and inspect the data", "◈"],
@@ -43,6 +44,13 @@ export default function AnalystWorkflow() {
   const [reportsLoaded, setReportsLoaded] = useState(false);
   const [title, setTitle] = useState("Data analysis report");
   const [businessQuestion, setBusinessQuestion] = useState("");
+  const [businessQuestions, setBusinessQuestions] = useState(() => {
+    try {
+      const saved = localStorage.getItem(`datadash:business-questions:${id}`);
+      const parsed = saved ? JSON.parse(saved) : []; return Array.isArray(parsed) ? parsed : [];
+    } catch { return []; }
+  });
+  const [questionDraft, setQuestionDraft] = useState("");
   const [audience, setAudience] = useState("Business stakeholders");
   const [rowGrain, setRowGrain] = useState("");
   const [summary, setSummary] = useState("");
@@ -93,7 +101,7 @@ export default function AnalystWorkflow() {
   }, [id, stage, dataset, suggestions.length]);
 
   useEffect(() => {
-    if (stage !== 4 || reportsLoaded) return;
+    if (![4, 5].includes(stage) || reportsLoaded) return;
     let live = true;
     api.get(`/datasets/${id}/reports`)
       .then((r) => { if (live) { setReports(r.data.reports || []); setReportsLoaded(true); } })
@@ -126,7 +134,20 @@ export default function AnalystWorkflow() {
   }, [id, stage, suggestions, chartData]);
   useEffect(() => { try { sessionStorage.setItem("datadash:workflow-stage:" + id, String(stage)); } catch { /* unavailable */ } }, [id, stage]);
   useEffect(() => { window.scrollTo({ top: 0, left: 0, behavior: "instant" }); }, [stage]);
-  useEffect(() => { setCustomSpec(null); setCustomFilters([]); setCustomChart(null); setHiddenSuggestionIds([]); }, [id]);
+  useEffect(() => {
+    setCustomSpec(null); setCustomFilters([]); setCustomChart(null); setHiddenSuggestionIds([]);
+    try {
+      const saved = localStorage.getItem(`datadash:business-questions:${id}`);
+      const parsed = saved ? JSON.parse(saved) : []; setBusinessQuestions(Array.isArray(parsed) ? parsed : []);
+    } catch { setBusinessQuestions([]); }
+  }, [id]);
+
+  // Persist only after the dataset-specific state has been restored on an id change.
+  // This prevents questions from a previous dataset being written into the next dataset's key.
+  useEffect(() => {
+    try { localStorage.setItem(`datadash:business-questions:${id}`, JSON.stringify(businessQuestions)); }
+    catch { /* storage may be unavailable or full */ }
+  }, [id, businessQuestions]);
 
   useEffect(() => {
     if (firstCategory?.name && !customSpec) setCustomSpec({ type: "bar", x: firstCategory.name, agg: "count" });
@@ -143,7 +164,7 @@ export default function AnalystWorkflow() {
     if (!reportsLoaded || reportInitialized) return;
     if (reports.length) {
       const newest = reports[0];
-      setReportId(newest.id); setTitle(newest.title); setBusinessQuestion(newest.business_question || ""); setAudience(newest.audience || "Business stakeholders"); setRowGrain(newest.row_grain || ""); setSummary(newest.executive_summary || "");
+      setReportId(newest.id); setTitle(newest.title); setBusinessQuestion(newest.business_question || ""); setBusinessQuestions(newest.business_questions || (newest.findings || []).filter((f) => f.kind === "question_answer").map((f) => f.question).filter(Boolean) || (newest.business_question ? [newest.business_question] : [])); setAudience(newest.audience || "Business stakeholders"); setRowGrain(newest.row_grain || ""); setSummary(newest.executive_summary || "");
       setFindings(businessOnly(newest.findings || [])); setRecommendations(businessOnly(newest.recommendations || []));
     }
     setReportInitialized(true);
@@ -162,7 +183,11 @@ export default function AnalystWorkflow() {
 
   async function saveReport() {
     setBusy(true); setError(""); setNotice("");
-    const body = { title, business_question: businessQuestion, audience, row_grain: rowGrain, executive_summary: summary, findings, recommendations };
+    const body = {
+      title, business_question: businessQuestion || businessQuestions[0] || "",
+      audience, row_grain: rowGrain, executive_summary: summary,
+      findings, recommendations,
+    };
     try {
       const response = reportId
         ? await api.put(`/datasets/${id}/reports/${reportId}`, body)
@@ -176,13 +201,13 @@ export default function AnalystWorkflow() {
 
   async function loadReport(report) {
     if (!report) return;
-    setReportId(report.id); setTitle(report.title); setBusinessQuestion(report.business_question || ""); setAudience(report.audience || "Business stakeholders"); setRowGrain(report.row_grain || ""); setSummary(report.executive_summary || "");
+    setReportId(report.id); setTitle(report.title); setBusinessQuestion(report.business_question || ""); setBusinessQuestions(report.business_questions || (report.findings || []).filter((f) => f.kind === "question_answer").map((f) => f.question).filter(Boolean) || (report.business_question ? [report.business_question] : [])); setAudience(report.audience || "Business stakeholders"); setRowGrain(report.row_grain || ""); setSummary(report.executive_summary || "");
     setFindings(businessOnly(report.findings || [])); setRecommendations(businessOnly(report.recommendations || []));
     setNotice(`Loaded report: ${report.title}`);
   }
 
   function newDraft() {
-    setReportId(null); setTitle(`${dataset.name} — Analysis report`); setBusinessQuestion(""); setAudience("Business stakeholders"); setRowGrain("");
+    setReportId(null); setTitle(`${dataset.name} — Analysis report`); setBusinessQuestion(""); setBusinessQuestions([]); setQuestionDraft(""); setAudience("Business stakeholders"); setRowGrain("");
     setSummary(`This analysis reviews ${dataset.profile.rows.toLocaleString("en-IN")} records across ${dataset.profile.columns} fields to identify business performance, opportunities and practical next steps.`);
     setFindings(analysis.business_insights || []); setRecommendations(analysis.recommendations || []); setNotice("Started a new report draft.");
   }
@@ -193,17 +218,55 @@ export default function AnalystWorkflow() {
     catch (e) { setError(errorMessage(e)); }
   }
 
+  function cleanQuestion(text) {
+    return String(text || "").trim().replace(/^(?:q\s*\d+\s*[.):\-–]\s*)?[^A-Za-z0-9]*/i, "").trim();
+  }
+
+  function addBusinessQuestion() {
+    const value = cleanQuestion(questionDraft);
+    if (!value) return;
+    const filler = new Set(["what", "which", "who", "is", "are", "was", "were", "the", "a", "an", "of", "for", "to", "does", "do", "did", "there", "that", "this", "me", "show", "tell", "please", "how"]);
+    const normalise = (text) => [...new Set(text.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w && !filler.has(w)))].sort().join(" ");
+    if (businessQuestions.some((q) => normalise(q) === normalise(value))) {
+      setNotice("That question (or a rewording of it) is already in your list."); return;
+    }
+    if (businessQuestions.length >= 10) { setNotice("You can add up to 10 business questions per analysis."); return; }
+    setBusinessQuestions((items) => [...items, value]);
+    if (!businessQuestion.trim()) setBusinessQuestion(value);
+    setQuestionDraft(""); setNotice("Business question added. It will be answered using available dataset evidence.");
+  }
+
+  function answerForQuestion(question) {
+    const saved = findings.find((item) => item.kind === "question_answer" && item.question?.trim().toLowerCase() === question.trim().toLowerCase());
+    if (saved) return { status: saved.status || "insufficient_evidence", answer: saved.answer || saved.evidence || "No answer was generated.", related: saved.related_findings || [], evidence: (saved.evidence_items || []).slice(0, 4), suggested: saved.suggested_questions || [], missing: saved.missing_terms || [] };
+    return { status: "pending_analysis", evidence: [], suggested: [], missing: [], answer: "A question-specific calculation will be generated when you run the complete analysis. DataDash will only provide an answer when the dataset contains the required fields and evidence; otherwise it will explain what is missing.", related: [] };
+  }
+
+  function addQuestionAnswerToReport(question) {
+    const answer = findings.find((item) => item.kind === "question_answer" && item.question?.trim().toLowerCase() === question.trim().toLowerCase());
+    if (!answer) {
+      setNotice("Run the complete analysis first so DataDash can calculate an evidence-based answer for this question.");
+      return;
+    }
+    setFindings((items) => {
+      const alreadyIncluded = items.some((item) => item.kind === "question_answer" && item.question?.trim().toLowerCase() === question.trim().toLowerCase());
+      return alreadyIncluded ? items : [...items, answer];
+    });
+    setNotice("Question and its dataset-based answer added to the analysis report. Save the report to keep it permanently.");
+  }
+
   async function runFullAnalystPipeline() {
     if (!dataset) return;
     setBusy(true); setError(""); setNotice("");
     try {
       const result = await api.post(`/datasets/${id}/auto-build`, {
-        business_question: businessQuestion,
+        business_question: businessQuestions[0] || "",
+        business_questions: businessQuestions,
         audience,
         row_grain: rowGrain,
-        apply_safe_text_trim: true,
+        apply_safe_text_trim: false,
       });
-      setNotice(`Analysis completed: ${result.data.dashboard.widgets} visuals across ${result.data.dashboard.pages.length} pages; ${result.data.report.title} saved.`);
+      setNotice(`Analysis completed: ${result.data.dashboard.widgets} visuals across ${result.data.dashboard.pages.length} pages; ${result.data.analysis_summary?.question_answers || 0} question-specific answers saved in the report.`);
       navigate(`/dashboards/${result.data.dashboard.id}`, { state: { autoRun: result.data } });
     } catch (e) {
       setError(errorMessage(e));
@@ -230,11 +293,39 @@ export default function AnalystWorkflow() {
     finally { setBusy(false); }
   }
 
+  function reportDocument(autoPrint = false) {
+    return buildAnalysisReportHtml({
+      title,
+      datasetName: dataset?.name,
+      audience,
+      rowGrain,
+      businessQuestion: businessQuestions.length ? businessQuestions.join("\n") : businessQuestion,
+      businessQuestions,
+      dataQuality: analysis?.data_quality,
+      datasetStats: analysis?.dataset,
+      executiveSummary: summary,
+      findings,
+      questionAnswers: findings.filter((item) => item.kind === "question_answer"),
+      recommendations,
+      autoPrint,
+    });
+  }
+
   function exportReport() {
-    const body = `<!doctype html><html><head><meta charset="utf-8"><title>${safe(title)}</title><style>body{font:15px/1.65 Inter,Arial,sans-serif;max-width:900px;margin:50px auto;padding:0 24px;color:#172033}h1,h2{color:#27265a}h1{font-size:32px}h2{margin-top:32px;border-bottom:1px solid #ddd;padding-bottom:8px}.meta{color:#64748b}.item{padding:14px 0;border-bottom:1px solid #e5e7eb}.tag{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#655be0;font-weight:bold}footer{margin-top:40px;color:#64748b;font-size:12px}</style></head><body><div class="tag">DATADASH · INSIGHT STUDIO</div><h1>${safe(title)}</h1><p class="meta">Dataset: ${safe(dataset?.name)} · Audience: ${safe(audience)} · Grain: ${safe(rowGrain || "Not specified")} · ${new Date().toLocaleString()}</p><h2>Business question</h2><p>${safe(businessQuestion || "Not specified")}</p><h2>Executive summary</h2><p>${safe(summary).replace(/\n/g,"<br>")}</p><h2>Key findings</h2>${findings.map((f) => `<div class="item"><strong>${safe(f.title)}</strong><p>${safe(f.evidence)}</p><p>${safe(f.impact || f.interpretation)}</p>${f.action ? `<p><b>Next step:</b> ${safe(f.action)}</p>` : ""}</div>`).join("")}<h2>Recommendations</h2>${recommendations.map((r) => `<div class="item"><strong>${safe(r.title)}</strong><p>${safe(r.action)}</p><p class="meta">Priority: ${safe(r.priority || "Not set")}</p></div>`).join("")}<footer>Generated in DataDash Insight Studio. Findings are descriptive; validate business definitions and assumptions before acting.</footer></body></html>`;
-    const blob = new Blob([body], { type: "text/html;charset=utf-8" });
-    const url = URL.createObjectURL(blob); const a = document.createElement("a");
-    a.href = url; a.download = `${(title || "analysis-report").replace(/[^a-z0-9_-]/gi, "_")}.html`; a.click(); URL.revokeObjectURL(url);
+    const filename = `${(title || "analysis-report").replace(/[^a-z0-9_-]/gi, "_")}.html`;
+    downloadAnalysisReport(reportDocument(false), filename);
+  }
+
+  function printReport() {
+    const printWindow = window.open("", "_blank");
+    if (!printWindow) {
+      setError("The report window was blocked. Allow pop-ups for this site, then try Print / PDF again.");
+      return;
+    }
+    const html = reportDocument(true);
+    printWindow.document.open();
+    printWindow.document.write(html);
+    printWindow.document.close();
   }
 
   function updateItem(setter, index, key, value) {
@@ -289,10 +380,10 @@ export default function AnalystWorkflow() {
         <div className="row between wrap"><p className="helper-text">Review these findings before choosing a cleaning rule. Recommendations are suggestions, not automatic edits.</p><button className="btn" onClick={() => setStage(1)}>Review fixes in Prepare →</button></div>
       </section>
       <div className="grid workflow-two-col">
-        <section className="card glass-panel"><div className="panel-kicker">01 / BUSINESS CONTEXT</div><h3>Questions an analyst should ask</h3><ul className="question-list">{analysis.analyst_questions.map((q, i) => <li key={i}><span>{String(i + 1).padStart(2, "0")}</span>{q}</li>)}</ul><p className="helper-text">Before charting, write down the business question, target audience, metric definitions and expected grain of the analysis.</p></section>
+        <section className="card glass-panel"><div className="panel-kicker">01 / BUSINESS CONTEXT</div><h3>Questions an analyst should ask</h3><ul className="question-list">{analysis.analyst_questions.map((q, i) => <li key={i}><span>{String(i + 1).padStart(2, "0")}</span><div>{q}<button type="button" className="btn btn-ghost small" onClick={() => { if (!businessQuestions.some((item) => item.toLowerCase() === q.toLowerCase())) { setBusinessQuestions((items) => [...items, q]); if (!businessQuestion) setBusinessQuestion(q); } }}>＋ Add to my questions</button></div></li>)}</ul><p className="helper-text">Before charting, write down the business question, target audience, metric definitions and expected grain of the analysis.</p></section>
         <section className="card glass-panel"><div className="panel-kicker">02 / FIELD INVENTORY</div><h3>Data dictionary snapshot</h3><div className="field-inventory">{dataset.schema.map((col) => <div className="field-row" key={col.name}><span className={`field-type type-${col.kind}`}>{KIND_LABEL[col.kind] || col.kind}</span><strong>{col.name}</strong><span>{fmt(dataset.profile.column_profiles.find((p) => p.name === col.name)?.unique)} unique</span></div>)}</div></section>
       </div>
-      <div className="card context-panel"><div><span className="panel-kicker">DEFINE THE ANALYSIS</span><h3>Set the decision context</h3><p className="muted small">A useful analysis starts with a question, an audience and a clear unit of analysis.</p></div><div className="context-fields"><label>Business question<input value={businessQuestion} onChange={(e) => setBusinessQuestion(e.target.value)} placeholder="e.g. What is driving the decline in monthly sales?"/></label><label>Who will use this analysis?<input value={audience} onChange={(e) => setAudience(e.target.value)} placeholder="e.g. Sales leadership"/></label><label>What does one row represent?<input value={rowGrain} onChange={(e) => setRowGrain(e.target.value)} placeholder="e.g. One row per order line"/></label></div><div className="row between wrap"><p className="helper-text">These details will be included in your saved report.</p><div className="row wrap"><button className="btn btn-outline" onClick={() => setStage(1)}>Review preparation →</button><button className="btn" disabled={busy} onClick={runFullAnalystPipeline}>{busy ? "Running analyst pipeline…" : "✦ Run complete analysis & build dashboard"}</button></div></div></div>
+      <div className="card context-panel"><div><span className="panel-kicker">DEFINE THE ANALYSIS</span><h3>Set the decision context</h3><p className="muted small">Add one or more questions. DataDash will connect each question to evidence in this dataset and flag questions the available fields cannot answer.</p></div><div className="context-fields"><label>Add a business question<input value={questionDraft} onChange={(e) => setQuestionDraft(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addBusinessQuestion(); } }} placeholder="e.g. Which customer segments have the highest churn?"/><button type="button" className="btn btn-outline small" onClick={addBusinessQuestion} disabled={!questionDraft.trim()}>＋ Add question</button></label><label>Who will use this analysis?<input value={audience} onChange={(e) => setAudience(e.target.value)} placeholder="e.g. Sales leadership"/></label><label>What does one row represent?<input value={rowGrain} onChange={(e) => setRowGrain(e.target.value)} placeholder="e.g. One row per order line"/></label></div>{businessQuestions.length > 0 && <section className="question-answer-list"><div className="row between wrap"><strong>Questions for this analysis ({businessQuestions.length})</strong><span className="muted small">Answers are calculated when you run the complete analysis</span></div>{businessQuestions.map((question, index) => { const result = answerForQuestion(question); return <article className="question-answer-card" key={`${question}-${index}`}><div className="row between wrap"><strong>Q{index + 1}. {question}</strong><div className="row wrap"><button type="button" className="btn btn-outline small" onClick={() => addQuestionAnswerToReport(question)} disabled={result.status === "pending_analysis"}>＋ Add Q&amp;A to report</button><button className="btn btn-ghost small" onClick={() => setBusinessQuestions((items) => items.filter((_, i) => i !== index))}>Remove</button></div></div><p>{result.answer}</p>{result.evidence.length > 0 && <ul className="question-evidence">{result.evidence.map((line) => <li key={line}>{line}</li>)}</ul>}{result.status === "insufficient_evidence" && result.suggested.length > 0 && <div className="question-suggestions"><span className="muted small">Questions this dataset can answer:</span>{result.suggested.map((text) => <button type="button" key={text} className="prompt-chip" onClick={() => setQuestionDraft(text)}>{text}</button>)}</div>}<div className="row wrap"><span className={`finding-severity severity-${result.status === "evidence_available" ? "low" : "medium"}`}>{result.status === "evidence_available" ? "Evidence available" : result.status === "pending_analysis" ? "Awaiting analysis" : result.missing.length ? "Not in this dataset" : "Needs targeted analysis"}</span>{result.related.map((name) => <span className="count-pill" key={name}>{name}</span>)}</div></article>; })}</section>}<div className="row between wrap"><p className="helper-text">Questions, audience and row grain are recorded as analyst-provided context. Leave the row grain blank if you have not confirmed it.</p><button className="btn" disabled={busy} onClick={runFullAnalystPipeline}>{busy ? "Running analyst pipeline…" : "✦ Run complete analysis & build dashboard"}</button></div></div>
       <section className="card integrated-data-panel"><div className="row between wrap"><div><div className="panel-kicker">LIVE DATA GRID</div><h3>Inspect the actual records</h3><p className="muted small">Preview, sort and filter the rows behind your profile before choosing transformations or metrics.</p></div><span className="count-pill">{fmt(dataset.profile.rows)} records</span></div><DataTable datasetId={dataset.id} schema={dataset.schema} /></section>
     </section>}
 
@@ -349,7 +440,7 @@ export default function AnalystWorkflow() {
       <StageHeading number="06" title="Deliver and communicate" subtitle="Package the analysis for a decision-maker. Publish a dashboard for exploration and a written report for context, caveats and action." />
       <div className="grid workflow-two-col">
         <section className="card delivery-card"><div className="delivery-icon">▥</div><div className="panel-kicker">INTERACTIVE OUTPUT</div><h3>Dashboards</h3><p>Saved dashboards combine charts, filters and shareable read-only links.</p>{dashboards.filter((d) => d.dataset_id === Number(id)).map((d) => <div className="delivery-link" key={d.id}><span>{d.name}</span><Link to={`/dashboards/${d.id}`}>Open ↗</Link></div>)}<button className="btn btn-outline" onClick={createDashboard} disabled={busy || !suggestions.length}>{busy ? "Creating…" : "＋ Generate charts-only dashboard"}</button><button className="btn" onClick={runFullAnalystPipeline} disabled={busy}>{busy ? "Running…" : "✦ Run full analyst pipeline"}</button></section>
-        <section className="card delivery-card"><div className="delivery-icon">✎</div><div className="panel-kicker">WRITTEN OUTPUT</div><h3>Analysis report</h3><p>Executive summary, evidence-led findings and prioritised recommendations.</p><strong>{title}</strong><p className="muted small">{findings.length} findings · {recommendations.length} recommendations</p><div className="row wrap"><button className="btn" disabled={busy} onClick={saveReport}>Save report</button><button className="btn btn-outline" onClick={exportReport}>Export HTML</button><button className="btn btn-ghost" onClick={() => window.print()}>Print / PDF</button></div></section>
+        <section className="card delivery-card"><div className="delivery-icon">✎</div><div className="panel-kicker">WRITTEN OUTPUT</div><h3>Analysis report</h3><p>Executive summary, evidence-led findings and prioritised recommendations.</p><strong>{title}</strong><p className="muted small">{findings.length} findings · {recommendations.length} recommendations</p><div className="row wrap"><button className="btn" disabled={busy} onClick={saveReport}>Save report</button><button className="btn btn-outline" onClick={exportReport}>Export HTML</button><button className="btn btn-ghost" onClick={printReport}>Print / PDF</button></div></section>
       </div>
       <section className="card final-check"><div className="panel-kicker">PRE-PUBLISH CHECKLIST</div><h3>Before you share the work</h3>{["The business question and unit of analysis are clear.", "Cleaning decisions are documented and justified.", "Chart titles, units, filters and date ranges are clear.", "Findings include evidence and avoid causal claims without proof.", "Recommendations have a practical next step and priority.", "Sensitive data and access permissions have been reviewed."].map((item, i) => <label className="check-row" key={item}><input type="checkbox"/> {item}</label>)}</section>
     </section>}

@@ -9,10 +9,13 @@ from .serialize import to_jsonable
 
 
 def _numeric_profile(s: pd.Series) -> dict:
-    s = s.dropna()
+    s = pd.to_numeric(s, errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
     if s.empty:
         return {}
-    hist_counts, edges = np.histogram(s, bins=min(10, max(1, s.nunique())))
+    try:
+        hist_counts, edges = np.histogram(s, bins=min(10, max(1, s.nunique())))
+    except ValueError:  # range too small / too large for float bins (e.g. a constant 1e19 column)
+        hist_counts, edges = np.array([len(s)]), np.array([float(s.min()), float(s.max())])
     return {
         "min": s.min(), "max": s.max(), "mean": s.mean(), "median": s.median(),
         "std": s.std() if len(s) > 1 else 0.0,
@@ -55,7 +58,14 @@ def profile_frame(df: pd.DataFrame, schema: list[dict]) -> dict:
         }
         kind = col["kind"]
         if kind == "numeric":
-            entry.update(_numeric_profile(s))
+            # Binary flags are categorical outcomes, not continuous distributions.
+            values = s.dropna().unique()
+            is_binary_flag = len(values) == 2 and set(map(str, values)).issubset({"0", "1", "0.0", "1.0"})
+            if is_binary_flag:
+                entry["binary_flag"] = True
+                entry["value_counts"] = [{"value": str(k), "count": int(v)} for k, v in s.value_counts().items()]
+            else:
+                entry.update(_numeric_profile(s))
         elif kind in ("categorical", "text", "id"):
             entry.update(_categorical_profile(s))
         elif kind == "datetime":

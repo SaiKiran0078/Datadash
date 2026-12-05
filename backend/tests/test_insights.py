@@ -1,6 +1,6 @@
 import pandas as pd
 
-from app.engine.insights import build_analyst_insights
+from app.engine.insights import build_analyst_insights, calculate_financial_metrics
 
 
 def test_telco_like_data_prioritises_outcome_rates_and_excludes_customer_ids():
@@ -362,9 +362,10 @@ def test_financial_dataset_generates_decision_ready_weighted_insights_and_reconc
     schema = [{"name": col, "kind": "datetime" if col == "order_date" else
                "numeric" if col in {"quantity", "unit_cost_inr", "revenue_inr", "cost_inr", "profit_inr", "discount_pct"} else "categorical"}
               for col in frame.columns]
+    generated_segments = []
     result = build_analyst_insights(
         frame=frame, schema=schema, numeric_summary=[], category_summary=[],
-        segment_analysis=[], time_series=[], correlations=[], rows=len(frame),
+        segment_analysis=generated_segments, time_series=[], correlations=[], rows=len(frame),
     )
     findings = result["business_insights"]
     assert any(item["type"] == "financial_overview" for item in findings)
@@ -376,8 +377,150 @@ def test_financial_dataset_generates_decision_ready_weighted_insights_and_reconc
     assert all(item["type"] != "segment_comparison" for item in findings)
     assert all("averages differ" not in item["title"] for item in findings)
     assert any(kpi["label"] == "Total revenue" for kpi in result["kpis"])
-    assert any(kpi["label"] == "Calculated profit" for kpi in result["kpis"])
+    assert any(kpi["label"] == "Reported profit" for kpi in result["kpis"])
+    assert any(kpi["label"] == "Calculated profit (unit cost formula)" for kpi in result["kpis"])
+    assert result["metric_candidates"][0]["column"] == "revenue_inr"
+    assert len(result["recommendations"]) >= 2
+    assert all(item.get("title") and item.get("action") for item in result["recommendations"])
+    assert len({item["id"] for item in result["recommendations"]}) == len(result["recommendations"])
     assert any(visual["id"] == "financial-monthly-revenue" for visual in result["suggested_visuals"])
+    # The dashboard scorecard must have revenue/profit groups even when the
+    # generic segment input was empty or limited to schema-order measures.
+    revenue_region = next(item for item in generated_segments if item["category"] == "product_category" and item["measure"] == "revenue_inr")
+    assert len(revenue_region["groups"]) >= 2
+    assert sum(group["sum"] for group in revenue_region["groups"]) > 0
     overview = next(item for item in findings if item["type"] == "financial_overview")
-    assert overview["revenue_total"] == 134400.0
-    assert overview["profit_total"] == 36600.0
+    # Exact duplicate rows remain in scope until the analyst explicitly removes them.
+    assert overview["revenue_total"] == 146800.0
+    assert overview["profit_total"] == 40800.0
+    assert "26 records with valid financial inputs" in overview["evidence"]
+
+
+def test_financial_metrics_preserve_duplicate_rows_and_share_one_profit_formula():
+    frame = pd.DataFrame({
+        "region": ["North", "North", "South"],
+        "revenue_inr": [100.0, 100.0, 200.0],
+        "quantity": [2.0, 2.0, 2.0],
+        "unit_cost_inr": [20.0, 20.0, 50.0],
+        "cost_inr": [40.0, 40.0, 100.0],
+        "profit_inr": [60.0, 60.0, 100.0],
+    })
+    metrics = calculate_financial_metrics(frame)
+    schema = [{"name": column, "kind": "numeric" if column != "region" else "categorical"}
+              for column in frame.columns]
+    result = build_analyst_insights(
+        frame=frame, schema=schema, numeric_summary=[], category_summary=[],
+        segment_analysis=[], time_series=[], correlations=[], rows=len(frame),
+    )
+    kpis = {item["id"]: item for item in result["kpis"]}
+    overview = next(item for item in result["business_insights"] if item["type"] == "financial_overview")
+
+    assert metrics["records_total"] == 3
+    assert metrics["revenue_total"] == 400.0
+    assert metrics["profit_total"] == 220.0
+    assert round(metrics["margin_pct"], 2) == 55.0
+    assert kpis["kpi-records"]["value"] == 3
+    assert kpis["kpi-revenue"]["value"] == 400.0
+    assert kpis["kpi-profit"]["value"] == 220.0
+    assert kpis["kpi-profit"]["column"] is None
+    assert kpis["kpi-profit"]["formula"] == "reported field profit_inr"
+    assert kpis["kpi-calculated-profit"]["value"] == 220.0
+    assert "3 records with valid financial inputs" in overview["evidence"]
+
+
+def test_multiclass_status_missingness_and_partial_period_context_are_reported():
+    rows = []
+    statuses = (["Rejected"] * 20) + (["Settled"] * 15) + (["Pending"] * 15)
+    for index, status in enumerate(statuses):
+        rows.append({
+            "PolicyNumber": f"P{index + 1}",
+            "ClaimStatus": status,
+            "ClaimDate": None if status == "Rejected" else f"2024-06-{(index % 28) + 1:02d}",
+            "PremiumAmount": 600.0 if index < 40 else 590.0,
+            "ClaimAmount": 0.0 if status == "Rejected" else (1200.0 if status == "Settled" else 800.0),
+            "PolicyStartDate": pd.Timestamp("2024-05-01") + pd.Timedelta(days=index % 31),
+        })
+    frame = pd.DataFrame(rows)
+    schema = [
+        {"name": "PolicyNumber", "kind": "text"},
+        {"name": "ClaimStatus", "kind": "categorical"},
+        {"name": "ClaimDate", "kind": "datetime"},
+        {"name": "PremiumAmount", "kind": "numeric"},
+        {"name": "ClaimAmount", "kind": "numeric"},
+        {"name": "PolicyStartDate", "kind": "datetime"},
+    ]
+    periods = [
+        {"period": "2024-05", "count": 50, "sum": 30000.0, "mean": 600.0,
+         "start_date": "2024-05-01", "end_date": "2024-05-31"},
+        {"period": "2024-06", "count": 50, "sum": 30000.0, "mean": 600.0,
+         "start_date": "2024-06-01", "end_date": "2024-06-30"},
+        {"period": "2024-07", "count": 20, "sum": 11800.0, "mean": 590.0,
+         "start_date": "2024-07-01", "end_date": "2024-07-12"},
+    ]
+    result = build_analyst_insights(
+        frame=frame, schema=schema, numeric_summary=[], category_summary=[],
+        segment_analysis=[],
+        time_series=[{"date_column": "PolicyStartDate", "measure": "PremiumAmount", "periods": periods}],
+        correlations=[], rows=len(frame),
+    )
+
+    status_mix = next(item for item in result["business_insights"] if item["type"] == "categorical_outcome_mix")
+    assert status_mix["dimension"] == "ClaimStatus"
+    assert "Rejected: 20 (40.0%)" in status_mix["evidence"]
+    assert any(item["spec"].get("metric") == "outcome_count" and item["spec"].get("x") == "ClaimStatus"
+               for item in result["suggested_visuals"])
+
+    integrity = next(item for item in result["business_insights"] if item["type"] == "data_integrity")
+    assert integrity["missing_count"] == 20
+    assert "Rejected: 20/20 (100.0%)" in integrity["evidence"]
+
+    period = next(item for item in result["business_insights"] if item["type"] == "period_change")
+    assert period["partial_period"] is True
+    assert period["record_count_change_pct"] == -60.0
+    assert period["average_change_pct"] == -1.67
+    assert "Record volume changed from 50 to 20 (-60.0%)." in period["evidence"]
+    assert "Average PremiumAmount per record changed from 600 to 590 (-1.7%)" in period["evidence"]
+    assert "partial" in period["evidence"].lower()
+    assert "volume shifted" in period["title"]
+    assert "partial period" in period["title"]
+    assert any("full-period equivalent" in item["action"] for item in result["recommendations"])
+    assert any(item["id"] == "review-outcome-mix-ClaimStatus" for item in result["recommendations"])
+    assert any(item["id"] == "missingness-context-ClaimDate" for item in result["recommendations"])
+
+
+def test_semantic_aggregation_does_not_match_age_inside_coverage():
+    frame = pd.DataFrame({
+        "CoverageAmount": [10000.0, 20000.0, 30000.0],
+        "PremiumAmount": [100.0, 200.0, 300.0],
+        "Age": [30.0, 40.0, 50.0],
+    })
+    schema = [
+        {"name": "CoverageAmount", "kind": "numeric"},
+        {"name": "PremiumAmount", "kind": "numeric"},
+        {"name": "Age", "kind": "numeric"},
+    ]
+    result = build_analyst_insights(
+        frame=frame, schema=schema, numeric_summary=[], category_summary=[],
+        segment_analysis=[], time_series=[], correlations=[], rows=len(frame),
+    )
+    metrics = {item["column"]: item for item in result["metric_candidates"]}
+    assert metrics["CoverageAmount"]["suggested_aggregation"] == "mean"
+    assert metrics["PremiumAmount"]["suggested_aggregation"] == "sum"
+    assert metrics["Age"]["suggested_aggregation"] == "mean"
+    assert result["metric_candidates"][0]["column"] == "PremiumAmount"
+
+
+def test_senior_citizen_binary_dimension_uses_human_readable_labels():
+    frame = pd.DataFrame({
+        "SeniorCitizen": [0] * 30 + [1] * 30,
+        "Churn": ["No"] * 24 + ["Yes"] * 6 + ["No"] * 12 + ["Yes"] * 18,
+        "MonthlyCharges": [60.0] * 60,
+    })
+    schema = [{"name": "SeniorCitizen", "kind": "numeric"},
+              {"name": "Churn", "kind": "categorical"},
+              {"name": "MonthlyCharges", "kind": "numeric"}]
+    result = build_analyst_insights(frame=frame, schema=schema, numeric_summary=[], category_summary=[],
+                                    segment_analysis=[], time_series=[], correlations=[], rows=len(frame))
+    finding = next(item for item in result["business_insights"] if item.get("dimension") == "SeniorCitizen")
+    assert "Senior citizen" in finding["title"] or "Non-senior citizen" in finding["title"]
+    assert " for 1" not in finding["title"]

@@ -353,3 +353,17 @@ def test_time_chart_excludes_missing_dates_only_from_that_visual():
     assert result["meta"]["rows_used"] == 2
     assert result["meta"]["rows_excluded_missing_dimension"] == 1
     assert len(frame) == 3  # visual scoping never mutates or deletes source records
+
+
+# ---- 6.0.26 regression tests ------------------------------------------------
+def test_infinite_values_do_not_crash_ingest_and_are_reported():
+    data = b"a,b\n" + b"\n".join(f"{i},{'inf' if i == 1 else (i % 7) + 0.5}".encode() for i in range(1, 41)) + b"\n"
+    result = ingest("inf.csv", data)
+    assert result.frame["b"].notna().sum() == 39
+    assert any(d["column"] == "b" for d in result.profile["ingestion_diagnostics"])
+
+
+def test_day_first_header_conflict_is_reported_with_row_numbers():
+    data = b"order_date (DD/MM/YYYY),amount\n13/01/2025,10\n01/13/2025,20\n15/03/2025,30\n02/04/2025,40\n20/05/2025,50\n21/06/2025,60\n"
+    diagnostics = ingest("d.csv", data).profile["ingestion_diagnostics"]
+    assert diagnostics and diagnostics[0]["sample_values"][0]["row"] == 2

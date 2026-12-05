@@ -1,5 +1,7 @@
 import re
 
+import pandas as pd
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -107,6 +109,7 @@ def query_dashboard(
     dashboard = owned_dashboard(db, user, dashboard_id)
     import pandas as pd
 
+    from app.engine.insights import calculate_financial_metrics
     from app.engine.query import apply_filters
     filters = [f.model_dump() for f in body.filters]
     frame = store.load(dashboard.dataset)
@@ -122,6 +125,23 @@ def query_dashboard(
     cells = int(filtered.shape[0] * filtered.shape[1])
     missing = int(filtered.isna().sum().sum())
     summary = {"rows": len(filtered), "missing_cells": missing, "completeness_pct": round(100 * (cells - missing) / cells, 4) if cells else 100.0, "numeric_summary": numeric_summary}
+    financial = calculate_financial_metrics(filtered)
+    if financial is not None:
+        summary["financial_summary"] = {
+            "records_total": financial["records_total"],
+            "invalid_records": financial["invalid_records"],
+            "revenue_total": round(financial["revenue_total"], 2),
+            "profit_total": round(financial["profit_total"], 2),
+            "calculated_profit_total": round(financial["calculated_profit_total"], 2) if financial.get("calculated_profit_total") is not None else None,
+            "margin_pct": round(financial["margin_pct"], 2),
+            "formula": financial["formula"],
+            "profit_method": financial["profit_method"],
+            "cost_mismatches": financial["cost_mismatches"],
+            "recorded_cost_column": financial["cost_column"],
+            "units_total": round(financial["units_total"], 2) if financial["units_total"] is not None else None,
+            "units_valid_records": financial["units_valid_records"],
+            "units_missing": financial["units_missing"],
+        }
     return {"widgets": widgets, "summary": summary}
 
 
@@ -215,18 +235,28 @@ def _power_query_m(schema: list[dict]) -> str:
     ]) + "\n"
 
 
-def _dax_measures(schema: list[dict]) -> str:
+def _dax_measures(schema: list[dict], frame=None) -> str:
     measures = [
         "// DataDash starter measures for the imported DataDashData table.",
         "// Review business definitions and format strings before publishing.",
         "Record Count = COUNTROWS('DataDashData')",
     ]
+    used_names: set[str] = set()
     for column in schema:
         if column.get("kind") != "numeric":
             continue
         name = str(column["name"])
+        if frame is not None and _export_is_binary_numeric(frame[name]):
+            continue
+        if re.search(r"(^|[^a-z])(id|uuid|guid|key|code|index|serial)([^a-z]|$)", name, re.I):
+            continue
         dax_column = name.replace("]", "]]" )
         measure_name = re.sub(r"[^A-Za-z0-9_ ]+", "_", name).strip() or "Numeric Field"
+        candidate, n = measure_name, 2
+        while candidate.lower() in used_names:   # "Sales $" and "Sales %" must not collide
+            candidate, n = f"{measure_name}_{n}", n + 1
+        used_names.add(candidate.lower())
+        measure_name = candidate
         measures.extend([
             f"Total {measure_name} = SUM('DataDashData'[{dax_column}])",
             f"Average {measure_name} = AVERAGE('DataDashData'[{dax_column}])",
@@ -260,9 +290,11 @@ def _make_powerbi_package(dashboard, dataset, frame, rendered: list[dict]) -> by
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr(f"{base}/Data.csv", csv_buffer.getvalue().encode("utf-8-sig"))
         archive.writestr(f"{base}/Field_Dictionary.csv", pd_to_csv_bytes(fields))
+        quality_rows = _export_data_quality_rows(frame, dataset.schema_json)
+        archive.writestr(f"{base}/Data_Quality.csv", pd_to_csv_bytes([{"column": row[0], "detected_type": row[1], "rows": row[2], "non_missing": row[3], "missing": row[4], "missing_pct": row[5], "unique": row[6], "potential_outliers": row[7], "review_status": row[8]} for row in quality_rows]))
         archive.writestr(f"{base}/Dashboard_Model.json", json.dumps(model, indent=2, default=_json_default))
         archive.writestr(f"{base}/Power_Query_Import.m", _power_query_m(dataset.schema_json))
-        archive.writestr(f"{base}/DAX_Measures.dax", _dax_measures(dataset.schema_json))
+        archive.writestr(f"{base}/DAX_Measures.dax", _dax_measures(dataset.schema_json, frame))
         for index, widget in enumerate(dashboard.widgets, 1):
             rendered_widget = rendered_by_id.get(widget["id"], {})
             headers, rows = _widget_export_rows(widget, rendered_widget)
@@ -341,6 +373,8 @@ def _make_tableau_package(dashboard, dataset, frame, rendered: list[dict]) -> by
         archive.writestr(f"{base}.twb", xml_bytes)
         archive.writestr("Data/Data.csv", frame.to_csv(index=False).encode("utf-8-sig"))
         archive.writestr("Data/Field_Dictionary.csv", pd_to_csv_bytes(_field_dictionary(frame, dataset.schema_json)))
+        quality_rows = _export_data_quality_rows(frame, dataset.schema_json)
+        archive.writestr("Data/Data_Quality.csv", pd_to_csv_bytes([{"column": row[0], "detected_type": row[1], "rows": row[2], "non_missing": row[3], "missing": row[4], "missing_pct": row[5], "unique": row[6], "potential_outliers": row[7], "review_status": row[8]} for row in quality_rows]))
         archive.writestr("Data/Dashboard_Layout.json", json.dumps({"name": dashboard.name, "pages": pages, "widgets": dashboard.widgets, "filters": dashboard.filters}, indent=2, default=_json_default))
         for index, widget in enumerate(widget_entries, 1):
             headers, rows = _widget_export_rows(widget, rendered_by_id.get(widget["id"], {}))
@@ -350,6 +384,149 @@ def _make_tableau_package(dashboard, dataset, frame, rendered: list[dict]) -> by
         archive.writestr("README_OPEN_IN_TABLEAU.md", f"# {dashboard.name} — Tableau packaged workbook\n\nOpen the `{base}.twb` file inside this packaged workbook using Tableau Desktop or Tableau Reader. The packaged workbook includes its CSV data source under `Data/Data.csv`, so it does not depend on the exporting computer's source path. The workbook includes generated worksheets and dashboard pages based on DataDash's saved visual definitions. Validate the workbook in your installed Tableau version before publication.\n")
     return output.getvalue()
 
+
+
+
+def _is_insurance_export(frame) -> bool:
+    names = {str(c).lower().replace("_", "").replace(" ", "") for c in frame.columns}
+    return any("premium" in c for c in names) and any("claim" in c for c in names)
+
+
+def _export_is_binary_numeric(series) -> bool:
+    import pandas as pd
+    values = pd.to_numeric(series, errors="coerce").dropna().unique()
+    return len(values) > 0 and len(values) <= 2 and set(values.tolist()).issubset({0, 1})
+
+
+def _export_outcome_kpis(frame) -> list[tuple[str, str, float, int, int]]:
+    """Return explicitly named binary business outcomes as rate KPIs.
+
+    Values are not assigned a positive polarity for generic status fields. Only
+    conventional outcome names are considered and common positive/adverse labels
+    are interpreted conservatively.
+    """
+    import pandas as pd
+    patterns = ("churn", "attrition", "default", "fraud", "cancel", "returned", "return", "converted", "conversion", "approved", "success", "failed", "failure")
+    result = []
+    for column in frame.columns:
+        normalized = re.sub(r"[^a-z0-9]+", "", str(column).lower())
+        if not any(token in normalized for token in patterns):
+            continue
+        values = frame[column].dropna()
+        labels = {str(value).strip().lower() for value in values.unique()}
+        if len(labels) != 2:
+            continue
+        positive = next((v for v in values.unique() if str(v).strip().lower() in {"true", "yes", "1", "1.0", "churned", "defaulted", "fraud", "cancelled", "canceled", "returned", "converted", "approved", "success", "failed", "failure"}), None)
+        if positive is None:
+            continue
+        rate = float(values.eq(positive).mean() * 100)
+        result.append((f"{str(column)} rate", str(column), rate, int(values.eq(positive).sum()), int(len(values))))
+    return result[:3]
+
+
+def _export_general_numeric_kpis(frame, schema: list[dict]) -> list[tuple[str, str, str]]:
+    """Select useful continuous measures; never promote IDs or binary flags."""
+    candidates = []
+    for column in schema:
+        name = str(column.get("name", ""))
+        if column.get("kind") != "numeric" or re.search(r"(^|[^a-z])(id|uuid|guid|key|code|index|serial)([^a-z]|$)", name, re.I):
+            continue
+        values = frame[name]
+        if _export_is_binary_numeric(values):
+            continue
+        numeric = __import__("pandas").to_numeric(values, errors="coerce").dropna()
+        if numeric.nunique() <= 1:
+            continue
+        normalized = re.sub(r"[^a-z0-9]+", "", name.lower())
+        priority = 0
+        if any(token in normalized for token in ("revenue", "sales", "profit", "premium", "claim", "amount", "charges", "cost", "expense", "income")):
+            priority += 10
+        if any(token in normalized for token in ("age", "senior", "flag", "code", "zip", "postal")):
+            priority -= 20
+        candidates.append((priority, name, "mean" if any(token in normalized for token in ("rate", "price", "age", "tenure", "score", "rating", "margin", "average")) else "sum"))
+    candidates.sort(key=lambda item: (-item[0], item[1].lower()))
+    return [(name, name, aggregation) for _priority, name, aggregation in candidates[:4]]
+
+
+def _export_data_quality_rows(frame, schema: list[dict]) -> list[list[object]]:
+    """Column-level missingness and continuous-only IQR review counts."""
+    import pandas as pd
+    rows = []
+    for column in schema:
+        name = column["name"]
+        series = frame[name]
+        missing = int(series.isna().sum())
+        values = pd.to_numeric(series, errors="coerce").dropna() if column.get("kind") == "numeric" else pd.Series(dtype=float)
+        outliers = 0
+        if len(values) >= 4 and values.nunique() > 2:
+            q1, q3 = values.quantile(.25), values.quantile(.75)
+            spread = q3 - q1
+            outliers = int(((values < q1 - 1.5 * spread) | (values > q3 + 1.5 * spread)).sum())
+        rows.append([name, column.get("kind", "unknown"), int(len(frame)), int(len(frame) - missing), missing,
+                     round(100 * missing / max(len(frame), 1), 2), int(series.nunique(dropna=True)), outliers,
+                     "Review" if missing or outliers else "No flag"])
+    return rows
+
+
+def _export_business_kpis(frame) -> list[tuple[str, str, str]]:
+    """Return domain-relevant insurance KPIs as (label, column, aggregation)."""
+    if not _is_insurance_export(frame):
+        return []
+    normalized = {str(c).lower().replace("_", "").replace(" ", ""): str(c) for c in frame.columns}
+    priorities = [
+        (("premium",), "sum"),
+        (("claim",), "sum"),
+        (("coverage", "suminsured", "insuredvalue"), "mean"),
+    ]
+    result = []
+    for tokens, aggregation in priorities:
+        column = next((actual for key, actual in normalized.items() if any(token in key for token in tokens)), None)
+        if column and pd.api.types.is_numeric_dtype(pd.to_numeric(frame[column], errors="coerce")):
+            result.append((column, column, aggregation))
+    return result
+
+
+def _export_widget_entries(dashboard, frame) -> list[dict]:
+    widgets = [dict(w) for w in (dashboard.widgets or [])]
+    if not _is_insurance_export(frame):
+        return widgets
+    # Remove age/demographic trend widgets: they are not primary financial KPIs.
+    widgets = [w for w in widgets if not (
+        "age" in str(w.get("title", "")).lower()
+        and (w.get("page") or "").lower() == "trends"
+    )]
+    date_col = next((c for c in frame.columns if "date" in str(c).lower() and pd.to_datetime(frame[c], errors="coerce").notna().any()), None)
+    if date_col is None:
+        return widgets
+    existing = {str((w.get("spec") or {}).get("y", "")).lower() for w in widgets}
+    for label, column, _agg in _export_business_kpis(frame):
+        if column.lower() in existing:
+            continue
+        widgets.append({
+            "id": f"dd_export_{column.lower()}_trend",
+            "title": f"{column} over time",
+            "page": "Trends",
+            "display_type": "chart",
+            "spec": {"type": "line", "x": date_col, "y": column, "agg": "sum"},
+        })
+    return widgets
+
+
+def _export_rendered_map(rendered: list[dict], widgets: list[dict], frame) -> dict:
+    result = {str(item.get("id")): item for item in rendered}
+    if not _is_insurance_export(frame):
+        return result
+    date_col = next((c for c in frame.columns if "date" in str(c).lower() and pd.to_datetime(frame[c], errors="coerce").notna().any()), None)
+    if date_col is None:
+        return result
+    dates = pd.to_datetime(frame[date_col], errors="coerce")
+    for _label, column, aggregation in _export_business_kpis(frame):
+        valid = pd.DataFrame({"period": dates.dt.to_period("M").astype("string"), "value": pd.to_numeric(frame[column], errors="coerce")}).dropna()
+        grouped = valid.groupby("period", sort=True)["value"]
+        values = grouped.sum() if aggregation == "sum" else grouped.mean()
+        key = f"dd_export_{column.lower()}_trend"
+        result[key] = {"id": key, "data": {"labels": values.index.tolist(), "datasets": [{"label": column, "data": [float(v) for v in values.tolist()]}]}}
+    return result
 
 def _make_excel_workbook(dashboard, dataset, frame, rendered: list[dict]) -> bytes:
     import io
@@ -362,16 +539,27 @@ def _make_excel_workbook(dashboard, dataset, frame, rendered: list[dict]) -> byt
     from openpyxl.utils import get_column_letter
 
     output = io.BytesIO()
-    workbook = Workbook(write_only=True)
+    workbook = Workbook()
+    workbook.remove(workbook.active)   # openpyxl always adds an empty "Sheet"; the export should not ship it
     header_fill = PatternFill("solid", fgColor="253858")
     header_font = Font(color="FFFFFF", bold=True)
+
+    def excel_literal(value):
+        if value is not None and not isinstance(value, (str, int, float, bool)):
+            value = _json_default(value)
+        if isinstance(value, str) and value.startswith(("=", "+", "-", "@")):
+            return "'" + value
+        return value
 
     def add_sheet(title, headers, rows):
         ws = workbook.create_sheet(title=title[:31])
         if headers:
             cells = []
             for value in headers:
-                cell = WriteOnlyCell(ws, value=str(value))
+                safe_header = str(value)
+                if safe_header.startswith(("=", "+", "-", "@")):
+                    safe_header = "'" + safe_header
+                cell = WriteOnlyCell(ws, value=safe_header)
                 cell.fill = header_fill; cell.font = header_font
                 cells.append(cell)
             ws.append(cells)
@@ -379,7 +567,7 @@ def _make_excel_workbook(dashboard, dataset, frame, rendered: list[dict]) -> byt
             ws.auto_filter.ref = f"A1:{chr(64 + min(len(headers), 26))}1"
         row_count = 0
         for row in rows:
-            ws.append([_json_default(value) if value is not None else None for value in row])
+            ws.append([excel_literal(value) for value in row])
             row_count += 1
         if headers and row_count:
             ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{row_count + 1}"
@@ -392,20 +580,52 @@ def _make_excel_workbook(dashboard, dataset, frame, rendered: list[dict]) -> byt
     total_cells = int(frame.shape[0] * frame.shape[1])
     missing_cells = int(frame.isna().sum().sum())
     kpis = [["Records", len(frame)], ["Fields", len(frame.columns)], ["Missing cells", missing_cells], ["Completeness %", round(100 * (total_cells - missing_cells) / max(total_cells, 1), 2)]]
-    for column in dataset.schema_json:
-        if column.get("kind") != "numeric":
-            continue
-        values = pd.to_numeric(frame[column["name"]], errors="coerce").dropna()
+    business_kpis = _export_business_kpis(frame)
+    if business_kpis:
+        labels = {"premium": "Total Premium", "claim": "Total Claims", "coverage": "Average Coverage"}
+        selected_kpis = business_kpis
+    else:
+        selected_kpis = _export_general_numeric_kpis(frame, dataset.schema_json)
+    for _label, column, aggregation in selected_kpis:
+        values = pd.to_numeric(frame[column], errors="coerce").dropna()
         if not values.empty:
-            kpis.extend([[f"{column['name']} — Sum", float(values.sum())], [f"{column['name']} — Average", float(values.mean())], [f"{column['name']} — Median", float(values.median())]])
+            key = next((label for token, label in {"premium": "Total Premium", "claim": "Total Claims", "coverage": "Average Coverage"}.items() if token in column.lower()), column)
+            metric = float(values.sum() if aggregation == "sum" else values.mean())
+            kpis.append([key, metric])
+    for label, _column, rate, positive_count, valid_count in _export_outcome_kpis(frame):
+        kpis.append([label, rate])
     add_sheet("KPI Summary", ["Metric", "Value"], kpis)
+    quality_rows = _export_data_quality_rows(frame, dataset.schema_json)
+    add_sheet("Data Quality", ["Column", "Detected type", "Rows", "Non-missing", "Missing", "Missing %", "Unique", "Potential outliers", "Review status"], quality_rows)
+    business_kpis = _export_business_kpis(frame)
+    date_col = next((c for c in frame.columns if "date" in str(c).lower() and pd.to_datetime(frame[c], errors="coerce").notna().any()), None)
+    if business_kpis and date_col:
+        from openpyxl.chart import LineChart, Reference
+        trend_ws = workbook.create_sheet("Financial Trends")
+        trend_ws.append(["Month"] + [column for _label, column, _agg in business_kpis])
+        dates = pd.to_datetime(frame[date_col], errors="coerce")
+        trend_frame = pd.DataFrame({"Month": dates.dt.to_period("M").astype("string")})
+        for _label, column, _agg in business_kpis:
+            trend_frame[column] = pd.to_numeric(frame[column], errors="coerce")
+        aggregations = {column: ("sum" if aggregation == "sum" else "mean") for _label, column, aggregation in business_kpis}
+        grouped = trend_frame.groupby("Month", sort=True).agg(aggregations).reset_index()
+        for row in grouped.itertuples(index=False, name=None):
+            trend_ws.append(list(row))
+        chart = LineChart()
+        chart.title = "Business metric trends"
+        chart.y_axis.title = "Amount"
+        chart.x_axis.title = "Month"
+        chart.add_data(Reference(trend_ws, min_col=2, max_col=1 + len(business_kpis), min_row=1, max_row=trend_ws.max_row), titles_from_data=True)
+        chart.set_categories(Reference(trend_ws, min_col=1, min_row=2, max_row=trend_ws.max_row))
+        trend_ws.add_chart(chart, "G2")
 
-    rendered_by_id = {item["id"]: item for item in rendered}
+    export_widgets = _export_widget_entries(dashboard, frame)
+    rendered_by_id = _export_rendered_map(rendered, export_widgets, frame)
     page_rows = []
-    for widget in dashboard.widgets:
+    for widget in export_widgets:
         page_rows.append([widget.get("page") or "Overview", widget.get("title"), widget.get("display_type") or (widget.get("spec") or {}).get("type", "chart"), json.dumps(widget.get("spec") or {}, default=_json_default)])
     add_sheet("Dashboard Pages", ["Page", "Visual", "Type", "Configuration JSON"], page_rows)
-    used = {"Data", "Field Dictionary", "KPI Summary", "Dashboard Pages"}
+    used = {"Data", "Field Dictionary", "KPI Summary", "Data Quality", "Dashboard Pages"}
     for index, widget in enumerate(dashboard.widgets, 1):
         headers, rows = _widget_export_rows(widget, rendered_by_id.get(widget["id"], {}))
         base_name = re.sub(r"[^A-Za-z0-9 _-]+", "", widget.get("title") or f"Visual {index}")[:24].strip() or f"Visual {index}"
@@ -445,14 +665,18 @@ def _powerbi_project_package(dashboard, dataset, frame, rendered: list[dict]) ->
     columns = []
     for column in dataset.schema_json:
         name = str(column["name"])
+        binary_numeric = column.get("kind") == "numeric" and _export_is_binary_numeric(frame[name])
+        identifier_numeric = column.get("kind") == "numeric" and bool(re.search(r"(^|[^a-z])(id|uuid|guid|key|code|index|serial)([^a-z]|$)", name, re.I))
         columns.append({"name": name, "dataType": type_map.get(column.get("kind"), "string"),
-                        "sourceColumn": name, "summarizeBy": "none" if column.get("kind") not in {"numeric"} else "sum"})
+                        "sourceColumn": name, "summarizeBy": "none" if column.get("kind") != "numeric" or binary_numeric or identifier_numeric else "sum"})
     measures = [{"name": "Record Count", "expression": "COUNTROWS('DataDashData')", "formatString": "#,0"}]
     if dataset.schema_json:
-        nonblank_terms = [f"COUNT('DataDashData'[{str(c['name']).replace(']', ']]')}])" for c in dataset.schema_json]
+        # COUNTA supports text, numeric, date and boolean columns. COUNT would
+        # silently make a mixed-type completeness measure incorrect or invalid.
+        nonblank_terms = [f"COUNTA('DataDashData'[{str(c['name']).replace(']', ']]')}])" for c in dataset.schema_json]
         measures.append({"name": "Data Completeness %", "expression": f"DIVIDE({' + '.join(nonblank_terms)}, COUNTROWS('DataDashData') * {len(dataset.schema_json)})", "formatString": "0.0%"})
     for column in dataset.schema_json:
-        if column.get("kind") != "numeric":
+        if column.get("kind") != "numeric" or _export_is_binary_numeric(frame[column["name"]]) or re.search(r"(^|[^a-z])(id|uuid|guid|key|code|index|serial)([^a-z]|$)", str(column["name"]), re.I):
             continue
         name = str(column["name"])
         escaped = name.replace("]", "]]" )
@@ -494,7 +718,7 @@ def _powerbi_project_package(dashboard, dataset, frame, rendered: list[dict]) ->
 
     # Recreate the same automatic overview visual intent shown by the DataDash UI.
     auto_widgets = []
-    numeric_names = [c["name"] for c in dataset.schema_json if c.get("kind") == "numeric"]
+    numeric_names = [c["name"] for c in dataset.schema_json if c.get("kind") == "numeric" and not _export_is_binary_numeric(frame[c["name"]]) and not re.search(r"(^|[^a-z])(id|uuid|guid|key|code|index|serial)([^a-z]|$)", str(c["name"]), re.I)]
     date_names = [c["name"] for c in dataset.schema_json if c.get("kind") == "datetime"]
     category_names = [c["name"] for c in dataset.schema_json if c.get("kind") in {"categorical", "boolean", "text"} and frame[c["name"]].nunique(dropna=True) > 1 and frame[c["name"]].nunique(dropna=True) <= 50]
     preferred_measure = next((n for n in numeric_names if any(t in n.lower() for t in ("revenue", "sales", "amount", "premium", "profit"))), numeric_names[0] if numeric_names else None)
@@ -572,6 +796,8 @@ def _powerbi_project_package(dashboard, dataset, frame, rendered: list[dict]) ->
         archive.writestr(f"{project}.pbip", json.dumps({"$schema": "https://developer.microsoft.com/json-schemas/fabric/pbip/pbipProperties/1.0.0/schema.json", "version": "1.0", "artifacts": [{"report": {"path": f"./{report_dir}"}}], "settings": {"enableAutoRecovery": True}}, indent=2) + "\n")
         archive.writestr(f"{project}.gitignore", "**/.pbi/localSettings.json\n**/.pbi/cache.abf\n")
         archive.writestr(f"{project}/Data.csv", frame.to_csv(index=False).encode("utf-8-sig"))
+        quality_rows = _export_data_quality_rows(frame, dataset.schema_json)
+        archive.writestr(f"{project}/Data_Quality.csv", pd_to_csv_bytes([{"column": row[0], "detected_type": row[1], "rows": row[2], "non_missing": row[3], "missing": row[4], "missing_pct": row[5], "unique": row[6], "potential_outliers": row[7], "review_status": row[8]} for row in quality_rows]))
         write_json(f"{model_dir}/definition.pbism", {"$schema": "https://developer.microsoft.com/json-schemas/fabric/item/semanticModel/definitionProperties/1.0.0/schema.json", "version": "1.0", "settings": {}})
         write_json(f"{model_dir}/model.bim", model_bim)
         write_json(f"{report_dir}/definition.pbir", {"$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definitionProperties/2.0.0/schema.json", "version": "4.0", "datasetReference": {"byPath": {"path": f"../{model_dir}"}}})
@@ -592,7 +818,8 @@ def _powerbi_project_package(dashboard, dataset, frame, rendered: list[dict]) ->
                     "filterConfig": {}
                 }
                 write_json(f"{page_dir}/visuals/{visual_id}/visual.json", visual)
-        archive.writestr(f"{project}/README_OPEN_IN_POWER_BI.md", f"""# {dataset.name} — Power BI Project\n\nThis ZIP contains a Power BI Project (PBIP) with an editable semantic model (TMSL) and report definition (PBIR). PBIP is the editable project format; it is not a PBIX binary file. Microsoft documents PBIP as a folder-based project with a report folder and semantic-model folder.\n\n## Open\n1. Extract the ZIP to a normal folder.\n2. Open `{project}.pbip` in Power BI Desktop (use a recent Desktop release with PBIP/PBIR support).\n3. The semantic model embeds the CSV snapshot in its Power Query expression, so it does not depend on a source-file path or location setting.\n4. Refresh the model. Review the inferred field types and measures before publishing.\n\n## Included\n- `{project}.Report/`: editable report pages and visual definitions for the dashboard pages.\n- `{project}.SemanticModel/`: editable model, typed columns and DAX measures.\n- `{project}/Data.csv`: data snapshot used by the model.\n\nThe PBIP files are generated from DataDash's saved visual metadata and include an embedded data snapshot. The semantic model uses TMSL (`model.bim`) with the matching PBIP format version. The data query is self-contained and has no machine-specific path. Please validate the project in Power BI Desktop before production use; DataDash cannot run Power BI Desktop's native validation engine in the server container.\n""")
+        archive.writestr(f"{project}/README_OPEN_IN_POWER_BI.md", f"""# {dataset.name} — Power BI Project\n\nThis ZIP contains a Power BI Project (PBIP) with an editable semantic model (TMSL) and report definition (PBIR). PBIP is the editable project format; it is not a PBIX binary file. Microsoft documents PBIP as a folder-based project with a report folder and semantic-model folder.\n\n## Open\n1. Extract the ZIP to a normal folder.\n2. Open `{project}.pbip` in Power BI Desktop (use a recent Desktop release with PBIP/PBIR support).\n3. The semantic model embeds the CSV snapshot in its Power Query expression, so it does not depend on a source-file path or location setting.\n4. Refresh the model. Review the inferred field types and measures before publishing.\n\n## Included\n- `{project}.Report/`: editable report pages and visual definitions for the dashboard pages.\n- `{project}.SemanticModel/`: editable model, typed columns and DAX measures.\n- `{project}/Data.csv`: data snapshot used by the model.
+- `{project}/Data_Quality.csv`: column-level missingness and continuous-measure outlier review summary.\n\nThe PBIP files are generated from DataDash's saved visual metadata and include an embedded data snapshot. The semantic model uses TMSL (`model.bim`) with the matching PBIP format version. The data query is self-contained and has no machine-specific path. Please validate the project in Power BI Desktop before production use; DataDash cannot run Power BI Desktop's native validation engine in the server container.\n""")
     return output.getvalue()
 
 
@@ -626,17 +853,31 @@ def _make_powerpoint_report(dashboard, dataset, frame, rendered: list[dict]) -> 
     numeric=[c for c in dataset.schema_json if c.get('kind')=='numeric']
     total_cells=max(len(frame)*max(len(frame.columns),1),1); complete=100*(1-int(frame.isna().sum().sum())/total_cells)
     kpis=[("Records",f"{len(frame):,}"),("Fields",str(len(frame.columns))),("Completeness",f"{complete:.1f}%")]
-    if numeric:
-        vals=__import__('pandas').to_numeric(frame[numeric[0]['name']],errors='coerce')
-        kpis.append((f"Total {numeric[0]['name']}",f"{vals.sum():,.2f}"))
+    business_kpis = _export_business_kpis(frame)
+    if business_kpis:
+        for _label, column, aggregation in business_kpis:
+            vals=__import__('pandas').to_numeric(frame[column],errors='coerce').dropna()
+            if not vals.empty:
+                metric = vals.sum() if aggregation == "sum" else vals.mean()
+                label = "Total Premium" if "premium" in column.lower() else "Total Claims" if "claim" in column.lower() else "Average Coverage" if "coverage" in column.lower() else column
+                kpis.append((label, f"{metric:,.2f}"))
+    else:
+        for _label, column, aggregation in _export_general_numeric_kpis(frame, dataset.schema_json):
+            vals=__import__('pandas').to_numeric(frame[column],errors='coerce').dropna()
+            if not vals.empty:
+                metric = vals.sum() if aggregation == "sum" else vals.mean()
+                kpis.append((f"{'Total' if aggregation == 'sum' else 'Average'} {column}", f"{metric:,.2f}"))
+    for label, _column, rate, _positive_count, _valid_count in _export_outcome_kpis(frame):
+        kpis.append((label, f"{rate:.1f}%"))
     for i,(label,value) in enumerate(kpis):
         x=.65+(i%2)*6.2; y=1.7+(i//2)*2.1
         sh=slide.shapes.add_shape(1, Inches(x), Inches(y), Inches(5.7), Inches(1.55)); sh.fill.solid(); sh.fill.fore_color.rgb=RGBColor(239,242,250); sh.line.color.rgb=purple
         tb=slide.shapes.add_textbox(Inches(x+.25), Inches(y+.2), Inches(5.2), Inches(1.1)); tf=tb.text_frame; tf.text=label; tf.paragraphs[0].font.size=Pt(13); tf.paragraphs[0].font.color.rgb=muted; p=tf.add_paragraph(); p.text=value; p.font.size=Pt(27); p.font.bold=True; p.font.color.rgb=navy
     # Dashboard chart slides (native editable charts)
-    rendered_by_id={x['id']:x for x in rendered}
-    for page in sorted({w.get('page') or 'Overview' for w in dashboard.widgets}):
-        page_widgets=[w for w in dashboard.widgets if (w.get('page') or 'Overview')==page]
+    export_widgets = _export_widget_entries(dashboard, frame)
+    rendered_by_id = _export_rendered_map(rendered, export_widgets, frame)
+    for page in sorted({w.get('page') or 'Overview' for w in export_widgets}):
+        page_widgets=[w for w in export_widgets if (w.get('page') or 'Overview')==page]
         for start in range(0,len(page_widgets),2):
             slide=prs.slides.add_slide(prs.slide_layouts[6]); title(slide,page,"Editable charts generated from saved DataDash visual specifications")
             for pos,w in enumerate(page_widgets[start:start+2]):
@@ -660,10 +901,14 @@ def _make_powerpoint_report(dashboard, dataset, frame, rendered: list[dict]) -> 
     # Evidence-led analyst findings: descriptive only, with no causal inference.
     slide=prs.slides.add_slide(prs.slide_layouts[6]); title(slide,"Analyst findings", "Descriptive evidence from the exported dataset snapshot")
     y_pos=1.45
-    for column in [c for c in dataset.schema_json if c.get("kind")=="numeric"][:5]:
+    finding_columns = [c for c in dataset.schema_json if c.get("kind")=="numeric"]
+    preferred = {column for _label, column, _agg in (business_kpis or _export_general_numeric_kpis(frame, dataset.schema_json))}
+    finding_columns = [c for c in finding_columns if c["name"] in preferred]
+    for column in finding_columns[:5]:
         series=__import__('pandas').to_numeric(frame[column["name"]],errors="coerce").dropna()
         if series.empty: continue
-        text_line=f"{column['name']}: total {series.sum():,.2f} · average {series.mean():,.2f} · median {series.median():,.2f} · range {series.min():,.2f} to {series.max():,.2f} · {int(series.isna().sum())} missing in source"
+        missing_count = int(frame[column["name"]].isna().sum())
+        text_line=f"{column['name']}: total {series.sum():,.2f} · average {series.mean():,.2f} · median {series.median():,.2f} · range {series.min():,.2f} to {series.max():,.2f} · {missing_count} missing in source"
         b=slide.shapes.add_textbox(Inches(.8), Inches(y_pos), Inches(11.7), Inches(.65)); b.text_frame.text=text_line; b.text_frame.paragraphs[0].font.size=Pt(14); b.text_frame.paragraphs[0].font.color.rgb=navy; y_pos += .82
     category = next((c for c in dataset.schema_json if c.get("kind") in {"categorical","text","boolean"} and frame[c["name"]].nunique(dropna=True)>1), None)
     if category and y_pos < 6.2:
@@ -674,9 +919,14 @@ def _make_powerpoint_report(dashboard, dataset, frame, rendered: list[dict]) -> 
     # Findings and methodology
     slide=prs.slides.add_slide(prs.slide_layouts[6]); title(slide,"Data quality & analyst considerations")
     total_missing=int(frame.isna().sum().sum()); duplicates=int(frame.duplicated().sum())
-    paragraphs=[f"Missing cells: {total_missing:,} ({100*total_missing/max(len(frame)*max(len(frame.columns),1),1):.2f}% of all cells).",f"Exact duplicate rows: {duplicates:,}.","Missing values and duplicates are reported, not silently deleted or imputed.","Review business definitions, units, row grain and exceptional values before publishing decisions."]
+    missing_columns = [(c["name"], int(frame[c["name"]].isna().sum())) for c in dataset.schema_json if int(frame[c["name"]].isna().sum())]
+    missing_detail = "; ".join(f"{name}: {count:,}" for name, count in missing_columns[:5]) or "None"
+    quality_rows = _export_data_quality_rows(frame, dataset.schema_json)
+    outlier_columns = [(row[0], row[7]) for row in quality_rows if row[7]]
+    outlier_detail = "; ".join(f"{name}: {count:,}" for name, count in outlier_columns[:4]) or "None flagged"
+    paragraphs=[f"Missing cells: {total_missing:,} ({100*total_missing/max(len(frame)*max(len(frame.columns),1),1):.2f}% of all cells).",f"Missing by field: {missing_detail}.",f"Exact duplicate rows: {duplicates:,}.",f"Potential continuous-measure outliers (IQR review only): {outlier_detail}.","Missing values, duplicates and outliers are reported, not silently deleted, imputed or capped.","Review business definitions, units, row grain and exceptional values before publishing decisions."]
     for i,t in enumerate(paragraphs):
-        b=slide.shapes.add_textbox(Inches(.8), Inches(1.55+i*.9), Inches(11.7), Inches(.65)); b.text_frame.text=t; b.text_frame.paragraphs[0].font.size=Pt(17 if i<2 else 14); b.text_frame.paragraphs[0].font.color.rgb=navy
+        b=slide.shapes.add_textbox(Inches(.8), Inches(1.45+i*.72), Inches(11.7), Inches(.58)); b.text_frame.text=t; b.text_frame.paragraphs[0].font.size=Pt(15 if i in (0,2) else 12); b.text_frame.paragraphs[0].font.color.rgb=navy
     out=io.BytesIO(); prs.save(out); return out.getvalue()
 
 @router.get("/{dashboard_id}/export/{platform}")
@@ -695,7 +945,7 @@ def export_dashboard_portable(
 
     platform = platform.lower()
     if platform not in {"powerbi", "powerbi-project", "tableau", "excel", "powerpoint"}:
-        raise HTTPException(404, "Supported exports are powerbi-project, tableau, excel and powerpoint")
+        raise HTTPException(404, "Supported exports are powerbi, powerbi-project, tableau, excel and powerpoint")
     dashboard = owned_dashboard(db, user, dashboard_id)
     dataset = owned_dataset(db, user, dashboard.dataset_id)
     frame = store.load(dataset)
@@ -712,8 +962,8 @@ def export_dashboard_portable(
         media_type, extension = "application/zip", "tableau.twbx"
     elif platform == "powerpoint":
         payload = _make_powerpoint_report(dashboard, dataset, frame, rendered)
-        media_type, extension = "application/vnd.openxmlformats-officedocument.presentationml.presentation", "pptx"
+        media_type, extension = "application/vnd.openxmlformats-officedocument.presentationml.presentation", "report.pptx"
     else:
         payload = _make_excel_workbook(dashboard, dataset, frame, rendered)
-        media_type, extension = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx"
+        media_type, extension = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "workbook.xlsx"
     return StreamingResponse(io.BytesIO(payload), media_type=media_type, headers={"Content-Disposition": f'attachment; filename="{safe_name}_{extension}"', "Cache-Control": "no-store"})

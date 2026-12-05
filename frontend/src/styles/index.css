@@ -1032,7 +1032,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   padding: 18px 20px;
   border: 1px solid rgba(139, 130, 255, .18);
   border-radius: 16px;
-  background: linear-gradient(135deg, rgba(111, 98, 220, .075), rgba(18, 29, 52, .24));
+  background: linear-gradient(135deg, color-mix(in srgb, var(--surface) 94%, #8b82ff 6%), var(--surface));
 }
 .analytical-insight-cards article > div > strong {
   display: flex;
@@ -1059,7 +1059,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   padding: 10px 12px;
   border-left: 3px solid #8b82ff;
   border-radius: 0 9px 9px 0;
-  background: rgba(139, 130, 255, .08);
+  background: color-mix(in srgb, var(--surface) 90%, #8b82ff 10%);
 }
 .analytical-recommendations article {
   display: grid;
@@ -1069,7 +1069,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   padding: 16px 18px;
   border: 1px solid rgba(139, 130, 255, .16);
   border-radius: 14px;
-  background: rgba(16, 27, 48, .45);
+  background: var(--surface);
 }
 .analytical-recommendations article p {
   margin-top: 6px;
@@ -1078,3 +1078,459 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 @media (max-width: 640px) {
   .analytical-recommendations article { grid-template-columns: 1fr; }
 }
+
+/* DataDash PDF report: build a dedicated print tree instead of printing the active UI tab.
+   This guarantees a paper palette and includes every analytical page and saved visual. */
+.dashboard-pdf-report {
+  display: block;
+  position: fixed;
+  top: 0;
+  left: -10000px;
+  width: 794px;
+  visibility: hidden;
+  pointer-events: none;
+  z-index: -1;
+}
+
+@media print {
+  @page { size: A4; margin: 12mm 11mm 14mm; }
+
+  html, body, #root {
+    width: auto !important;
+    max-width: none !important;
+    min-width: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    color: #172033 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  body:has(.dashboard-pdf-report) .navbar { display: none !important; }
+  body:has(.dashboard-pdf-report) main.container {
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+  }
+  body:has(.dashboard-pdf-report) .dashboard-live-view { display: none !important; }
+  body:has(.dashboard-pdf-report) .dashboard-pdf-report {
+    display: block !important;
+    position: static !important;
+    top: auto !important;
+    left: auto !important;
+    width: 100% !important;
+    visibility: visible !important;
+    pointer-events: auto !important;
+    z-index: auto !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: #172033 !important;
+    font-family: 'DM Sans', Arial, sans-serif !important;
+    font-size: 9pt !important;
+    line-height: 1.45 !important;
+  }
+
+  .dashboard-pdf-report,
+  .dashboard-pdf-report * {
+    color: #172033 !important;
+    text-shadow: none !important;
+    box-shadow: none !important;
+    filter: none !important;
+    opacity: 1 !important;
+  }
+  .dashboard-pdf-report .muted,
+  .dashboard-pdf-report p,
+  .dashboard-pdf-report small,
+  .dashboard-pdf-report .analytical-kpi small,
+  .dashboard-pdf-report .analytical-insight-row article p,
+  .dashboard-pdf-report .analytical-insight-cards small,
+  .dashboard-pdf-report .analytical-recommendations p {
+    color: #53627a !important;
+  }
+  .dashboard-pdf-report .eyebrow { color: #5b55b5 !important; }
+  .dashboard-pdf-report h1,
+  .dashboard-pdf-report h2,
+  .dashboard-pdf-report h3,
+  .dashboard-pdf-report h4,
+  .dashboard-pdf-report strong,
+  .dashboard-pdf-report b { color: #172033 !important; }
+
+  .dashboard-report-cover,
+  .dashboard-report-run-summary,
+  .dashboard-pdf-report .card,
+  .dashboard-pdf-report .chart-card,
+  .dashboard-pdf-report .analytical-kpi,
+  .dashboard-pdf-report .analytical-insight-row article,
+  .dashboard-pdf-report .analytical-priority-list,
+  .dashboard-pdf-report .analytical-insight-cards article,
+  .dashboard-pdf-report .analytical-recommendations article,
+  .dashboard-pdf-report .dashboard-pivot-card,
+  .dashboard-pdf-report .empty-state {
+    background: #ffffff !important;
+    background-image: none !important;
+    border: 1px solid #dce3ed !important;
+    border-radius: 9px !important;
+    box-shadow: none !important;
+  }
+
+  .dashboard-report-cover {
+    padding: 0 0 12px !important;
+    border: 0 !important;
+    border-bottom: 2px solid #6257e8 !important;
+    border-radius: 0 !important;
+    margin-bottom: 12px !important;
+  }
+  .dashboard-report-cover h1 { font-size: 22pt !important; margin: 0 0 6px !important; }
+  .dashboard-report-cover > p { margin: 0 0 12px !important; }
+  .dashboard-report-meta-grid {
+    display: grid !important;
+    grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+    gap: 7px !important;
+    margin: 12px 0 !important;
+  }
+  .dashboard-report-meta-grid article {
+    display: flex !important;
+    flex-direction: column !important;
+    gap: 3px !important;
+    min-width: 0 !important;
+    padding: 9px !important;
+    border: 1px solid #dce3ed !important;
+    border-radius: 8px !important;
+    background: #f8faff !important;
+    break-inside: avoid !important;
+  }
+  .dashboard-report-meta-grid strong { font-size: 15pt !important; line-height: 1.15 !important; }
+  .dashboard-report-meta-grid span { color: #53627a !important; font-size: 7.5pt !important; }
+  .dashboard-report-scope {
+    padding: 8px 10px !important;
+    border-left: 3px solid #6257e8 !important;
+    background: #f7f8ff !important;
+    color: #34445c !important;
+    overflow-wrap: anywhere !important;
+  }
+  .dashboard-report-snapshot {
+    margin: 10px 0 !important;
+    padding: 10px 11px !important;
+    border: 1px solid #dce3ed !important;
+    border-radius: 8px !important;
+    background: #fbfcff !important;
+    break-inside: avoid !important;
+  }
+  .dashboard-report-snapshot-heading {
+    display: flex !important;
+    justify-content: space-between !important;
+    align-items: center !important;
+    gap: 8px !important;
+    margin-bottom: 7px !important;
+    color: #64748b !important;
+    font-size: 7.5pt !important;
+  }
+  .dashboard-report-snapshot-heading .eyebrow { margin: 0 !important; }
+  .dashboard-report-snapshot-grid {
+    display: grid !important;
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+    gap: 8px !important;
+  }
+  .dashboard-report-snapshot-grid article {
+    display: flex !important;
+    flex-direction: column !important;
+    gap: 3px !important;
+    min-width: 0 !important;
+    padding: 8px 9px !important;
+    border-left: 3px solid #7065ee !important;
+    border-radius: 5px !important;
+    background: #f3f5ff !important;
+    break-inside: avoid !important;
+  }
+  .dashboard-report-snapshot-grid strong { font-size: 14pt !important; line-height: 1.15 !important; }
+  .dashboard-report-snapshot-grid span { color: #53627a !important; font-size: 7.5pt !important; }
+  .dashboard-report-method-note,
+  .dashboard-report-contents { color: #53627a !important; font-size: 8pt !important; line-height: 1.45 !important; }
+  .dashboard-report-cost-warning { margin: 6px 0 0 !important; padding: 7px 9px !important; border-left: 3px solid #c27a23 !important; background: #fff8ed !important; color: #704a1b !important; break-inside: avoid !important; }
+  .dashboard-report-contents { margin: 7px 0 0 !important; }
+  .dashboard-report-run-summary { padding: 12px 14px !important; margin: 12px 0 !important; }
+  .dashboard-report-run-summary h2 { font-size: 15pt !important; }
+  .dashboard-report-run-steps { display: grid !important; grid-template-columns: repeat(2, minmax(0, 1fr)) !important; gap: 7px !important; }
+  .dashboard-report-run-steps article { display: flex !important; flex-direction: column !important; gap: 3px !important; padding: 8px !important; border: 1px solid #dce3ed !important; border-radius: 7px !important; background: #f8faff !important; break-inside: avoid !important; }
+  .dashboard-report-run-steps span { color: #53627a !important; }
+
+  .dashboard-pdf-report .analytical-dashboard-report { display: block !important; margin: 0 !important; gap: 0 !important; }
+  .dashboard-pdf-report .dashboard-report-page {
+    display: block !important;
+    margin: 0 !important;
+    padding: 12px 0 0 !important;
+    border-top: 1px solid #dce3ed !important;
+    break-before: page !important;
+    page-break-before: always !important;
+    break-inside: auto !important;
+  }
+  .dashboard-pdf-report .analytical-dashboard-report > .dashboard-report-overview {
+    border-top: 0 !important;
+    padding-top: 0 !important;
+    break-before: page !important;
+    page-break-before: always !important;
+  }
+  .dashboard-report-page-title { margin: 0 0 10px !important; }
+  .dashboard-report-page-title h2 { font-size: 18pt !important; margin: 0 0 3px !important; }
+  .dashboard-report-page-title p { margin: 0 !important; }
+
+  .dashboard-pdf-report .analytical-kpi-grid {
+    display: grid !important;
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+    gap: 7px !important;
+    margin: 8px 0 12px !important;
+  }
+  .dashboard-pdf-report .analytical-kpi {
+    min-width: 0 !important;
+    min-height: 82px !important;
+    padding: 9px 10px !important;
+    background: #ffffff !important;
+    background-image: none !important;
+    border: 1px solid #dce3ed !important;
+    border-top: 3px solid #7065ee !important;
+    border-radius: 8px !important;
+    break-inside: avoid !important;
+  }
+  .dashboard-pdf-report .analytical-kpi strong { font-size: 16pt !important; line-height: 1.15 !important; }
+  .dashboard-pdf-report .analytical-kpi b { font-size: 8pt !important; }
+  .dashboard-pdf-report .analytical-kpi small { font-size: 7pt !important; }
+  .dashboard-pdf-report .analytical-insight-row {
+    display: grid !important;
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+    gap: 7px !important;
+    margin: 8px 0 12px !important;
+  }
+  .dashboard-pdf-report .analytical-insight-row article { padding: 9px !important; break-inside: avoid !important; }
+  .dashboard-pdf-report .analytical-insight-row article strong { font-size: 11pt !important; }
+  .dashboard-pdf-report .analytical-chart-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; gap: 8px !important; }
+  .dashboard-pdf-report .dashboard-report-page .grid.charts > :only-child {
+    grid-column: 1 / -1 !important;
+    width: 100% !important;
+  }
+  .dashboard-pdf-report .dashboard-report-page .grid.charts > :only-child.chart-card .chart-box {
+    height: 330px !important;
+    min-height: 330px !important;
+  }
+  .dashboard-pdf-report .chart-card { padding: 10px !important; break-inside: avoid !important; }
+  .dashboard-pdf-report .chart-card h3 { color: #172033 !important; font-size: 9pt !important; }
+  /* Chart.js canvases had a 270px min-height while the report wrapper was
+     only 190px tall. Because chart cards use overflow:hidden, the excess
+     canvas was clipped, removing category ticks and the bottom of pie charts. */
+  .dashboard-pdf-report .chart-box {
+    display: flex !important;
+    flex-direction: column !important;
+    height: 270px !important;
+    min-height: 270px !important;
+    max-height: none !important;
+    overflow: visible !important;
+  }
+  .dashboard-pdf-report .chart-box canvas {
+    display: block !important;
+    width: 100% !important;
+    height: 100% !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    flex: 1 1 auto !important;
+  }
+  .dashboard-pdf-report .chart-quality-note {
+    margin: 4px 0 0 !important;
+    padding: 0 2px !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    color: #65748b !important;
+    font-size: 6.5pt !important;
+    line-height: 1.25 !important;
+  }
+
+  /* Long insight panels must split between individual findings instead of
+     moving the entire card to a new page and leaving its section title alone. */
+  .dashboard-pdf-report .dashboard-report-insights > .card {
+    break-inside: auto !important;
+    page-break-inside: auto !important;
+  }
+  .dashboard-pdf-report .dashboard-report-insights .analytical-insight-cards > article,
+  .dashboard-pdf-report .dashboard-report-insights .analytical-recommendations > article {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+  .dashboard-pdf-report .analytical-priority-list { padding: 11px !important; }
+  .dashboard-pdf-report .analytical-priority-list > article { break-inside: avoid !important; }
+  .dashboard-pdf-report .analytical-insight-cards article,
+  .dashboard-pdf-report .analytical-recommendations article {
+    padding: 9px 11px !important;
+    background: #f8faff !important;
+    border: 1px solid #dce3ed !important;
+    border-radius: 8px !important;
+    break-inside: avoid !important;
+  }
+  .dashboard-pdf-report .insight-symbol { background: #edf0ff !important; }
+  .dashboard-pdf-report .analytical-insight-cards .insight-next-action { background: #f1f4ff !important; border-left-color: #6257e8 !important; }
+  .dashboard-pdf-report .priority-pill { background: #f1f5f9 !important; color: #34445c !important; }
+  .dashboard-pdf-report .priority-high { background: #fff1f2 !important; }
+  .dashboard-pdf-report .priority-medium { background: #fff7ed !important; }
+  .dashboard-pdf-report .priority-low { background: #ecfdf5 !important; }
+  .dashboard-pdf-report .signal-positive { color: #047857 !important; }
+  .dashboard-pdf-report .signal-negative { color: #b91c1c !important; }
+
+  .dashboard-pdf-report .table-wrap,
+  .dashboard-pdf-report .dashboard-pivot-scroll,
+  .dashboard-pdf-report .dashboard-pivot-scroll.table-wrap {
+    width: 100% !important;
+    max-width: 100% !important;
+    height: auto !important;
+    max-height: none !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    border: 1px solid #dce3ed !important;
+    border-radius: 7px !important;
+  }
+  .dashboard-pdf-report table {
+    width: 100% !important;
+    min-width: 0 !important;
+    border-collapse: collapse !important;
+    table-layout: auto !important;
+    background: #ffffff !important;
+    color: #172033 !important;
+  }
+  .dashboard-pdf-report thead { display: table-header-group !important; }
+  .dashboard-pdf-report th {
+    position: static !important;
+    top: auto !important;
+    z-index: auto !important;
+    background: #edf2f8 !important;
+    color: #34445c !important;
+    border: 1px solid #dce3ed !important;
+  }
+  .dashboard-pdf-report td {
+    background: #ffffff !important;
+    color: #172033 !important;
+    border: 1px solid #e5eaf1 !important;
+    white-space: normal !important;
+    overflow-wrap: anywhere !important;
+  }
+  .dashboard-pdf-report tbody tr:nth-child(even) td { background: #f7f9fc !important; }
+  .dashboard-pdf-report tr { break-inside: avoid !important; page-break-inside: avoid !important; }
+  .dashboard-pdf-report .no-print,
+  .dashboard-pdf-report button { display: none !important; }
+}
+
+
+/* Compact, visible data-quality context for both the live dashboard and PDF. */
+.analytical-data-quality { margin: 10px 0 14px; padding: 13px 15px; }
+.analytical-data-quality .section-heading { margin-bottom: 10px; }
+.analytical-quality-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; }
+.analytical-quality-metrics article { display: flex; flex-direction: column; gap: 2px; padding: 9px 11px; border: 1px solid var(--border, #dce3ed); border-radius: 8px; min-width: 0; }
+.analytical-quality-metrics strong { font-size: 15px; line-height: 1.2; }
+.analytical-quality-metrics span { color: var(--muted, #64748b); font-size: 11px; }
+.analytical-quality-issues { margin: 9px 0 0; padding-left: 18px; display: grid; gap: 5px; }
+.analytical-quality-issues li { padding-left: 2px; font-size: 11px; }
+.analytical-quality-issues li span { display: block; color: var(--muted, #64748b); margin-top: 2px; }
+@media (max-width: 640px) { .analytical-quality-metrics { grid-template-columns: 1fr; } }
+@media print { .analytical-data-quality { break-inside: avoid; page-break-inside: avoid; background: #fff !important; color: #172033 !important; border: 1px solid #dce3ed !important; } .analytical-quality-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)) !important; } }
+
+
+/* Analyst review: outlier records are inspectable without changing source data. */
+.analytical-quality-issues li .btn { margin-top: .55rem; align-self: flex-start; }
+.analytical-outlier-review { margin-top: 1rem; padding: 1rem; border: 1px solid var(--border, #334155); border-radius: 12px; background: var(--surface, rgba(15,23,42,.35)); }
+.analytical-outlier-review .table-wrap { max-height: 360px; overflow: auto; }
+.analytical-outlier-review table { min-width: 680px; }
+.analytical-outlier-review td:last-child { min-width: 340px; white-space: normal; }
+@media print { .analytical-outlier-review, .analytical-quality-issues .btn { display: none !important; } }
+
+/* Multi-question analyst context and evidence response cards */
+.question-answer-list{display:flex;flex-direction:column;gap:12px;padding:14px;border:1px solid var(--border);border-radius:14px;background:rgba(100,116,139,.06)}
+.question-answer-card{padding:14px;border:1px solid var(--border);border-radius:12px;background:var(--surface,rgba(255,255,255,.04));display:flex;flex-direction:column;gap:9px}
+.question-answer-card>p{margin:0;line-height:1.6;font-size:.88rem}
+.question-answer-card .row strong{flex:1;min-width:0}
+.context-fields label .btn{margin-top:8px}
+@media(max-width:760px){.question-answer-card .row{align-items:flex-start}}
+
+/* Multi-question analyst context and evidence response cards */
+.question-answer-list{display:flex;flex-direction:column;gap:12px;padding:14px;border:1px solid var(--border);border-radius:14px;background:rgba(100,116,139,.06)}
+.question-answer-card{padding:14px;border:1px solid var(--border);border-radius:12px;background:var(--surface,rgba(255,255,255,.04));display:flex;flex-direction:column;gap:9px}
+.question-answer-card>p{margin:0;line-height:1.6;font-size:.88rem}
+.question-answer-card .row strong{flex:1;min-width:0}
+.context-fields label .btn{margin-top:8px}
+@media(max-width:760px){.question-answer-card .row{align-items:flex-start}}
+
+
+/* =========================================================================
+   6.0.28 — dark-theme completeness, readable Ask panel, print/PDF fixes
+   ========================================================================= */
+:root[data-theme="aurora"] { color-scheme: dark; }
+:root[data-theme="light"] { color-scheme: light; }
+
+.assistant-evidence { margin: 6px 0 8px; padding-left: 18px; font-size: .78rem; line-height: 1.55; }
+.assistant-evidence li { margin: 2px 0; }
+.assistant-answer strong { display: block; }
+
+/* Insight assistant, chips and small components that kept light-only colours in the dark theme */
+:root[data-theme="aurora"] .assistant-answer {
+  background: linear-gradient(135deg, rgba(125,111,255,.16), rgba(38,211,198,.09));
+  border: 1px solid rgba(143,130,255,.32); color: #e8effc;
+}
+:root[data-theme="aurora"] .assistant-answer strong { color: #ffffff; }
+:root[data-theme="aurora"] .assistant-answer p, :root[data-theme="aurora"] .assistant-answer li { color: #dbe6f8; }
+:root[data-theme="aurora"] .assistant-answer small, :root[data-theme="aurora"] .assistant-footnote { color: #9fb1cf; }
+:root[data-theme="aurora"] .assistant-footnote { border-top-color: rgba(145,170,215,.18); }
+:root[data-theme="aurora"] .prompt-chip { background: rgba(125,111,255,.13); border-color: rgba(143,130,255,.34); color: #cbc5ff; }
+:root[data-theme="aurora"] .prompt-chip:hover { background: rgba(125,111,255,.24); color: #fff; }
+:root[data-theme="aurora"] .pivot-result { background: rgba(18,28,48,.72); border-color: var(--border); }
+:root[data-theme="aurora"] .count-pill { background: rgba(125,111,255,.18); color: #cbc5ff; }
+:root[data-theme="aurora"] .badge-good { background: rgba(77,224,181,.14); color: #6ff0c9; }
+:root[data-theme="aurora"] .badge.kind-id { background: rgba(147,165,194,.16); color: #b8c6de; }
+:root[data-theme="aurora"] .step-index { background: rgba(125,111,255,.18); color: #cbc5ff; }
+:root[data-theme="aurora"] .icon-button { background: rgba(147,165,194,.12); color: #aebbd3; }
+:root[data-theme="aurora"] .icon-button:hover { background: rgba(255,113,143,.16); color: #ff9db1; }
+:root[data-theme="aurora"] .hero-mark { background: linear-gradient(145deg, rgba(125,111,255,.22), rgba(38,211,198,.14)); color: #cbc5ff; }
+:root[data-theme="aurora"] .pivot-field-chip { background: rgba(125,111,255,.16); border-color: rgba(143,130,255,.36); color: #d4cfff; }
+:root[data-theme="aurora"] .pivot-field-chip.teal { background: rgba(38,211,198,.13); border-color: rgba(66,226,206,.34); color: #7defe0; }
+:root[data-theme="aurora"] .pivot-field-chip button { background: rgba(255,255,255,.12); }
+:root[data-theme="aurora"] .pivot-guidance { color: #c6d3ea; }
+:root[data-theme="aurora"] .pivot-guidance span { color: #b3c1da; }
+:root[data-theme="aurora"] .pivot-guidance.warning { background: rgba(255,181,82,.10); border-color: rgba(255,195,111,.30); color: #ffd08a; }
+:root[data-theme="aurora"] .pivot-guidance.warning span { color: #f0cf9c; }
+:root[data-theme="aurora"] .dashboard-generate { background: linear-gradient(110deg, rgba(20,31,53,.96), rgba(35,31,76,.7), rgba(14,53,61,.5)); border-color: var(--border); }
+:root[data-theme="aurora"] .quality-card { background: linear-gradient(135deg, rgba(18,28,49,.96), rgba(14,23,41,.96)); }
+:root[data-theme="aurora"] .quality-item { border-top-color: rgba(145,170,215,.16); }
+:root[data-theme="aurora"] label { color: #c3d0e6; }
+:root[data-theme="aurora"] .pivot-measures label, :root[data-theme="aurora"] .context-fields label { color: #c3d0e6; }
+:root[data-theme="aurora"] .btn:disabled, :root[data-theme="aurora"] .btn-outline:disabled { opacity: .62; cursor: not-allowed; }
+:root[data-theme="aurora"] .btn-outline.small { color: #cbc5ff; border-color: rgba(143,130,255,.5); }
+:root[data-theme="aurora"] .finding-severity { color: #1a1204; }
+:root[data-theme="aurora"] .question-answer-card { background: rgba(255,255,255,.035); color: var(--text); }
+:root[data-theme="aurora"] .question-answer-card > p { color: #dbe6f8; }
+
+/* Print: charts are swapped for undistorted images (see utils/printCharts.js) */
+.print-chart-img { display: none; }
+@media print {
+  .print-chart-img { display: block !important; flex: 1 1 auto; width: 100%; min-height: 0; height: 100%; object-fit: contain; }
+  .chart-box canvas.has-print-image { display: none !important; }
+
+  /* Pivot summaries: full width, wrapped headers, nothing clipped */
+  .dashboard-pdf-report .dashboard-pivot-card { grid-column: 1 / -1 !important; overflow: visible !important; }
+  .dashboard-pdf-report .dashboard-pivot-scroll th,
+  .dashboard-pdf-report .dashboard-pivot-scroll td { white-space: normal !important; overflow-wrap: anywhere !important; word-break: normal; font-size: 8.5pt !important; padding: 5px 7px !important; }
+  .dashboard-pdf-report .dashboard-pivot-scroll table { table-layout: auto !important; min-width: 0 !important; }
+
+  /* Let report sections flow instead of forcing a new page for each (that left most pages nearly empty) */
+  .dashboard-pdf-report .dashboard-report-page,
+  .dashboard-pdf-report .analytical-dashboard-report > .dashboard-report-overview {
+    break-before: auto !important; page-break-before: auto !important;
+  }
+  .dashboard-pdf-report .dashboard-report-page-title { break-after: avoid; page-break-after: avoid; }
+  .dashboard-pdf-report .dashboard-report-page { margin-top: 10px !important; }
+}
+
+/* Question cards: evidence list and suggested questions */
+.question-evidence { margin: 6px 0 8px; padding-left: 18px; font-size: .8rem; line-height: 1.55; color: var(--muted, #64748b); }
+.question-suggestions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 6px 0 10px; }
+:root[data-theme="aurora"] .question-evidence { color: #b3c1da; }

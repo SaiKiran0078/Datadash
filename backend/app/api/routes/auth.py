@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import current_user, get_db, get_settings_dep, rate_limited
@@ -28,7 +29,12 @@ def register(body: Credentials, db: Session = Depends(get_db), settings: Setting
         raise HTTPException(409, "Email already registered")
     user = User(email=body.email, password_hash=hash_password(body.password))
     db.add(user)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Two simultaneous sign-ups for the same address: the unique index decides, the loser gets a clean 409.
+        db.rollback()
+        raise HTTPException(409, "Email already registered") from None
     return _token_response(user, settings)
 
 

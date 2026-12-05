@@ -55,7 +55,7 @@ def test_auth_is_rate_limited(make_client):
 def test_openapi_reports_current_application_version(client):
     spec = client.get("/api/openapi.json")
     assert spec.status_code == 200
-    assert spec.json()["info"]["version"] == "6.0.11"
+    assert spec.json()["info"]["version"] == "6.0.29"
 
 
 def test_security_headers_and_health(client):
@@ -135,6 +135,30 @@ def test_repository_sales_sample_produces_business_metrics_and_return_insights(c
     assert all("order_id" not in str(item).lower() for item in analysis["suggested_visuals"])
 
 
+
+def test_financial_analysis_prioritises_revenue_trends_and_builds_financial_segments(client):
+    h = signup(client)
+    rows = ["order_date,product_category,region,quantity,unit_cost_inr,revenue_inr,cost_inr,profit_inr"]
+    for index in range(24):
+        category = "Appliances" if index < 12 else "Furniture"
+        region = "North" if index % 2 else "South"
+        revenue = (6000 if category == "Appliances" else 5000) + (index % 6) * 100
+        cost = (4000 if category == "Appliances" else 3900) + (index % 4) * 50
+        quantity = 1 + (index % 3)
+        rows.append(f"2025-{(index % 12) + 1:02d}-15,{category},{region},{quantity},{cost},{revenue},{cost * quantity},{revenue-cost * quantity}")
+    ds = upload(client, h, ("\n".join(rows) + "\n").encode(), "financial_trend_test.csv")
+    response = client.get(f"/api/datasets/{ds['id']}/analysis", headers=h)
+    assert response.status_code == 200, response.text
+    analysis = response.json()
+    assert analysis["time_series"], analysis["dataset"]
+    assert analysis["time_series"][0]["measure"] == "revenue_inr"
+    assert analysis["time_series"][1]["measure"] == "profit_inr"
+    assert any(item["category"] == "product_category" and item["measure"] == "revenue_inr" and len(item["groups"]) == 2
+               for item in analysis["segment_analysis"])
+    assert any(item["category"] == "region" and item["measure"] == "profit_inr" and len(item["groups"]) == 2
+               for item in analysis["segment_analysis"])
+
+
 def test_analysis_adapts_to_non_financial_dataset(client):
     """HR/survey-style data should produce field-specific metrics and evidence, not finance KPIs."""
     h = signup(client)
@@ -187,6 +211,8 @@ def test_suggestions_chart_rows_outliers(client):
 
     out = client.get(base + "/outliers", params={"column": "revenue"}, headers=h).json()
     assert out["count"] >= 1 and out["rows"][0]["value"] == 900000
+    assert out["rows"][0]["context"]["product"] == "Tablet"
+    assert out["method"].startswith("IQR")
 
 
 def test_bad_chart_requests_are_400_or_422(client):
@@ -497,6 +523,7 @@ def test_automated_analyst_pipeline_creates_report_and_multipage_dashboard(clien
     base = f"/api/datasets/{ds['id']}"
     result = client.post(base + "/auto-build", headers=h, json={
         "business_question": "Which products and regions drive revenue?",
+        "business_questions": ["Which products drive revenue?", "Which regions have the highest sales?"],
         "audience": "Sales leadership",
         "row_grain": "One row per order line",
     })
@@ -506,6 +533,7 @@ def test_automated_analyst_pipeline_creates_report_and_multipage_dashboard(clien
     assert payload["dashboard"]["widgets"] > 0
     assert payload["dashboard"]["pages"]
     assert payload["report"]["id"]
+    assert payload["analysis_summary"]["question_answers"] == 2
     assert any(step["step"] == "Statistical analysis" for step in payload["applied_steps"])
     dashboard = client.get(f"/api/dashboards/{payload['dashboard']['id']}", headers=h).json()
     assert all(widget.get("page") for widget in dashboard["widgets"])
@@ -517,7 +545,15 @@ def test_automated_analyst_pipeline_creates_report_and_multipage_dashboard(clien
     })
     assert saved.status_code == 200, saved.text
     reports = client.get(base + "/reports", headers=h).json()["reports"]
-    assert any(report["id"] == payload["report"]["id"] for report in reports)
+    saved_report = next(report for report in reports if report["id"] == payload["report"]["id"])
+    assert saved_report["business_questions"] == [
+        "Which products drive revenue?", "Which regions have the highest sales?"
+    ]
+    question_answers = [item for item in saved_report["findings"] if item.get("kind") == "question_answer"]
+    assert [item["question"] for item in question_answers] == [
+        "Which products drive revenue?", "Which regions have the highest sales?"
+    ]
+    assert all(item.get("answer") and item.get("status") for item in question_answers)
 
 
 def test_automated_analyst_pipeline_is_idempotent(client):
@@ -530,7 +566,7 @@ def test_automated_analyst_pipeline_is_idempotent(client):
     assert first["report"]["id"] == second["report"]["id"]
 
 
-def test_auto_build_only_applies_safe_whitespace_cleanup_and_keeps_undo(client):
+def test_auto_build_does_not_clean_source_without_explicit_approval_and_keeps_manual_cleaning_available(client):
     h = signup(client, "auto-clean@example.com")
     payload = b"order_date,region,revenue\n2025-01-01, North ,100\n2025-02-01,South,120\n2025-03-01,North,90\n2025-04-01,South,110\n"
     response = client.post("/api/datasets", headers=h, files={"file": ("whitespace.csv", payload, "text/csv")})
@@ -540,9 +576,9 @@ def test_auto_build_only_applies_safe_whitespace_cleanup_and_keeps_undo(client):
     assert result.status_code == 200, result.text
     body = result.json()
     assert body["status"] == "completed"
-    assert any(step["step"] == "Normalize text whitespace" for step in body["applied_steps"])
-    # The ingestion pipeline already trims ordinary uploaded CSV values. Verify the automatic
-    # cleaner itself on a deliberately unnormalized in-memory frame as well.
+    assert not any(step["step"] == "Normalize text whitespace" for step in body["applied_steps"])
+    assert body["pending_decisions"] is not None
+    # Verify the explicit cleaner itself remains available on a deliberately unnormalized frame.
     import pandas as pd
     from app.api.routes.datasets import _clean_frame
     cleaned, log = _clean_frame(pd.DataFrame({"region": [" North ", "South", "   "]}), [{"type": "trim_text"}])
@@ -635,6 +671,36 @@ def test_dashboard_interactive_query_cross_filters_all_widgets(client):
             assert widget["data"]["meta"]["filtered_rows"] <= ds["rows"]
 
 
+def test_dashboard_query_returns_filter_scoped_reconciled_financial_metrics(client):
+    h = signup(client, "financial@example.com")
+    csv = (
+        "region,revenue_inr,quantity,unit_cost_inr,cost_inr,profit_inr\n"
+        "North,100,2,20,40,60\n"
+        "North,100,2,20,40,60\n"
+        "South,200,2,50,100,100\n"
+    ).encode()
+    ds = upload(client, h, csv, "financial.csv")
+    created = client.post("/api/dashboards", headers=h, json={
+        "name": "Financial reconciliation", "dataset_id": ds["id"], "widgets": [],
+    })
+    assert created.status_code == 201, created.text
+    dashboard_id = created.json()["id"]
+
+    all_summary = client.post(f"/api/dashboards/{dashboard_id}/query", headers=h, json={"filters": []}).json()["summary"]["financial_summary"]
+    north_summary = client.post(f"/api/dashboards/{dashboard_id}/query", headers=h, json={
+        "filters": [{"column": "region", "op": "eq", "value": "North"}],
+    }).json()["summary"]["financial_summary"]
+
+    assert all_summary["records_total"] == 3
+    assert all_summary["revenue_total"] == 400.0
+    assert all_summary["profit_total"] == 220.0
+    assert all_summary["margin_pct"] == 55.0
+    assert north_summary["records_total"] == 2
+    assert north_summary["revenue_total"] == 200.0
+    assert north_summary["profit_total"] == 120.0
+    assert north_summary["margin_pct"] == 60.0
+
+
 def test_powerbi_project_is_self_contained_and_has_pbip_structure(client):
     import io
     import json
@@ -650,6 +716,9 @@ def test_powerbi_project_is_self_contained_and_has_pbip_structure(client):
         model = next(n for n in names if n.endswith("model.bim"))
         source = json.loads(archive.read(model))
         expression = source["model"]["tables"][0]["partitions"][0]["source"]["expression"]
+        completeness = next(item for item in source["model"]["tables"][0]["measures"] if item["name"] == "Data Completeness %")
+        assert "COUNTA(" in completeness["expression"]
+        assert "COUNT('DataDashData'" not in completeness["expression"]
         assert any("Binary.FromText" in line for line in expression)
         assert not any("File.Contents" in line for line in expression)
         assert any(n.endswith("definition.pbir") for n in names)
@@ -670,8 +739,11 @@ def test_tableau_package_and_powerpoint_export_are_generated(client):
     tableau = client.get(f"/api/dashboards/{dashboard_id}/export/tableau", headers=h)
     assert tableau.status_code == 200
     with zipfile.ZipFile(io.BytesIO(tableau.content)) as archive:
-        assert any(n.endswith(".twb") for n in archive.namelist())
+        import xml.etree.ElementTree as ET
+        twb_name = next(n for n in archive.namelist() if n.endswith(".twb"))
+        ET.fromstring(archive.read(twb_name))
         assert "Data/Data.csv" in archive.namelist()
+        assert any(n.endswith("Field_Dictionary.csv") for n in archive.namelist())
     pptx = client.get(f"/api/dashboards/{dashboard_id}/export/powerpoint", headers=h)
     assert pptx.status_code == 200
     deck = Presentation(io.BytesIO(pptx.content))
@@ -809,3 +881,107 @@ def test_workbook_import_respects_dataset_quota_atomically(make_client):
         data={"sheet_names": '["Sales", "Customers"]'})
     assert response.status_code == 409
     assert client.get("/api/datasets", headers=h).json()["datasets"] == []
+
+
+def test_analysis_api_preserves_period_date_bounds_for_partial_month_detection(client):
+    headers = signup(client, "partial-period@example.com")
+    rows = ["PolicyStartDate,PremiumAmount,Segment"]
+    for month, day_count, record_count, amount in [
+        ("2024-01", 31, 10, 600),
+        ("2024-02", 28, 10, 600),
+        ("2024-03", 10, 3, 590),
+    ]:
+        for index in range(record_count):
+            day = (index % day_count) + 1
+            premium = amount + index if record_count != 3 else amount + (index * 10)
+            rows.append(f"{month}-{day:02d},{premium},Standard")
+    content = ("\n".join(rows) + "\n").encode()
+    dataset = upload(client, headers, content, "partial_period.csv")
+
+    response = client.get(f"/api/datasets/{dataset['id']}/analysis", headers=headers)
+    assert response.status_code == 200, response.text
+    analysis = response.json()
+    series = next(item for item in analysis["time_series"] if item["measure"] == "PremiumAmount")
+    assert series["periods"][-1]["start_date"] == "2024-03-01"
+    assert series["periods"][-1]["end_date"] == "2024-03-03"
+    finding = next(item for item in analysis["business_insights"] if item["type"] == "period_change")
+    assert finding["partial_period"] is True
+    assert "partial period" in finding["title"]
+
+
+def test_excel_export_neutralizes_formula_like_source_text(client):
+    from io import BytesIO
+    from openpyxl import load_workbook
+    h = signup(client, "excel-safe@example.com")
+    content = b'label,amount\n"=HYPERLINK(""https://example.com"",""click"")",12\n+cmd,20\n'
+    ds = upload(client, h, content, "formula_like.csv")
+    dashboard = client.post("/api/dashboards", headers=h, json={"name": "Safe Excel", "dataset_id": ds["id"], "widgets": []}).json()
+    response = client.get(f"/api/dashboards/{dashboard['id']}/export/excel", headers=h)
+    assert response.status_code == 200
+    book = load_workbook(BytesIO(response.content), read_only=True, data_only=False)
+    values = [row[0].value for row in book["Data"].iter_rows(min_row=2, max_col=1)]
+    assert values == ["'=HYPERLINK(\"https://example.com\",\"click\")", "'+cmd"]
+    assert all(cell.data_type != "f" for row in book["Data"].iter_rows() for cell in row)
+    book.close()
+
+
+def test_analysis_does_not_flag_binary_numeric_dimension_as_outlier(client):
+    h = signup(client, "binary-quality@example.com")
+    rows = ["SeniorCitizen,Churn,MonthlyCharges"]
+    for index in range(60):
+        senior = index % 2
+        churn = "Yes" if (senior == 1 and index % 4 != 0) or (senior == 0 and index % 5 == 0) else "No"
+        rows.append(f"{senior},{churn},{50 + index}")
+    payload = ("\n".join(rows) + "\n").encode()
+    uploaded = client.post("/api/datasets", headers=h, files={"file": ("binary-quality.csv", payload, "text/csv")})
+    assert uploaded.status_code == 201, uploaded.text
+    result = client.get(f"/api/datasets/{uploaded.json()['id']}/analysis", headers=h)
+    assert result.status_code == 200, result.text
+    issues = result.json()["data_quality"]["issues"]
+    assert not any(issue.get("column") == "SeniorCitizen" and issue.get("type") == "outliers" for issue in issues)
+
+# ------------------------------------------------------------------ /ask (calculation-backed Q&A)
+def test_ask_answers_by_calculation_and_matches_pandas(client):
+    import io
+
+    import pandas as pd
+
+    h = signup(client)
+    ds = upload(client, h)
+    res = client.post(f"/api/datasets/{ds['id']}/ask", headers=h, json={"question": "Which region has the highest total units?"})
+    assert res.status_code == 200, res.text
+    body = res.json()
+    raw = pd.read_csv(io.BytesIO(sales_csv()))
+    raw = raw[raw["region"] != "N/A"]
+    expected = raw.groupby("region")["units"].sum().sort_values(ascending=False)
+    assert body["status"] == "evidence_available"
+    assert expected.index[0] in body["answer"] and f"{int(expected.iloc[0]):,}" in body["answer"]
+    assert body["calculation"].startswith("sum of units grouped by region")
+
+
+def test_ask_validates_and_isolates_users(client):
+    h1 = signup(client)
+    h2 = signup(client, email="other@example.com")
+    ds = upload(client, h1)
+    assert client.post(f"/api/datasets/{ds['id']}/ask", headers=h1, json={"question": "hi"[:2]}).status_code == 422
+    assert client.post(f"/api/datasets/{ds['id']}/ask", headers=h2, json={"question": "What is the average units?"}).status_code in (403, 404)
+    assert client.post(f"/api/datasets/{ds['id']}/ask", json={"question": "What is the average units?"}).status_code in (401, 403)
+
+
+def test_auto_build_reports_exactly_the_widgets_it_saved(client):
+    h = signup(client, "auto-persist@example.com")
+    ds = upload(client, h)
+    result = client.post(f"/api/datasets/{ds['id']}/auto-build", headers=h, json={
+        "business_questions": ["Which products drive revenue?", "Which regions have the highest sales?"],
+    }).json()
+    saved = client.get(f"/api/dashboards/{result['dashboard']['id']}", headers=h).json()["widgets"]
+    assert len(saved) == result["dashboard"]["widgets"] <= 20
+    assert sorted({w["page"] for w in saved}) == result["dashboard"]["pages"]
+
+
+def test_pivot_rejects_malformed_input_with_422(client):
+    h = signup(client, "pivot-bad@example.com")
+    ds = upload(client, h)
+    url = f"/api/datasets/{ds['id']}/pivot"
+    assert client.post(url, headers=h, json={"rows": "region", "measure": "revenue"}).status_code == 422
+    assert client.post(url, headers=h, json={"rows": ["region"], "aggregation": ["sum"]}).status_code == 422

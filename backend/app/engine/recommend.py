@@ -18,7 +18,13 @@ from .outliers import count_outliers
 # "rating" should be averaged, never summed.
 HEADLINE_NAMES = re.compile(r"(revenue|sales|amount|total|profit|income|spend|expense|cost|turnover|gmv)", re.IGNORECASE)
 ADDITIVE_NAMES = re.compile(r"(qty|quantity|units|count|orders|visits|clicks|views)", re.IGNORECASE)
-AVERAGE_NAMES = re.compile(r"(price|rate|rating|score|age|percent|pct|ratio|margin|discount|temp|average|avg)", re.IGNORECASE)
+AVERAGE_NAMES = re.compile(r"(price|rate|rating|score|age|percent|pct|ratio|margin|discount|temp|average|avg|tenure|duration|seniority)", re.IGNORECASE)
+
+
+def is_binary_flag(series: pd.Series) -> bool:
+    """A numeric column holding only 0/1 is a yes/no flag (SeniorCitizen), not a quantity to sum or average."""
+    values = pd.to_numeric(series, errors="coerce").dropna().unique()
+    return len(values) == 2 and set(float(v) for v in values) == {0.0, 1.0}
 MAX_MEASURES = 3
 MAX_CATEGORIES = 3
 
@@ -50,9 +56,10 @@ def _pretty(agg: str, y: str, x: str, by: bool = True) -> str:
 
 def recommend_charts(df: pd.DataFrame, schema: list[dict], limit: int = 12) -> list[dict]:
     kinds = {c["name"]: c["kind"] for c in schema}
-    numeric = [c for c, k in kinds.items() if k == "numeric"]
+    flags = [c for c, k in kinds.items() if k == "numeric" and is_binary_flag(df[c])]
+    numeric = [c for c, k in kinds.items() if k == "numeric" and c not in flags]
     datetimes = [c for c, k in kinds.items() if k == "datetime"]
-    cats = [c for c, k in kinds.items() if k in ("categorical", "boolean", "text")]
+    cats = [c for c, k in kinds.items() if k in ("categorical", "boolean", "text") or c in flags]
     # Best categories first: fewest distinct values (but at least 2 so there is something to compare)
     cats = sorted((c for c in cats if 2 <= df[c].nunique() <= (20 if kinds[c] == "text" else 30)), key=lambda c: (df[c].nunique(), list(kinds).index(c)))[:MAX_CATEGORIES]
     # Prefer headline metrics (revenue, sales...) first, then counts, then everything else
